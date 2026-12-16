@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deflake"
+version = "0.1.0"
+description = "Run a test repeatedly inside Docker and report its failure rate."
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.scripts]
+deflake = "deflake.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["deflake*"]

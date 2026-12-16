@@ -1,0 +1,3 @@
+[llm]
+# Fireworks Nexus Auto model ID. See https://docs.fireworks.ai/nexus/auto
+model = "auto"

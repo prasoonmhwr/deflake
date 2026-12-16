@@ -1,0 +1,722 @@
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import re
+import sys
+import uuid
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_response
+from deflake.patch import PatchError, apply_patch
+from deflake.report import write_fix_report
+from deflake.runner import (
+    IGNORED_DIRS,
+    DeflakeError,
+    collect_runs,
+)
+
+MAX_LOG_FILES = 5
+MAX_LOG_CHARS = 12_000
+MAX_SOURCE_FILES = 30
+MAX_SOURCE_FILE_CHARS = 30_000
+MAX_SOURCE_CHARS = 120_000
+MAX_PREVIOUS_PATCH_CHARS = 8_000
+
+SYSTEM_PROMPT = """\
+You are an expert software engineer diagnosing and fixing flaky tests.
+Return ONLY a JSON object with exactly these keys:
+  "diagnosis": a concise explanation of the root cause, and
+  "patch": a unified diff that fixes the cause.
+The unified diff must apply cleanly to the current project root using standard
+unified diff paths (--- a/path/to/file and +++ b/path/to/file). You may modify
+existing files and add new files, but do not rename or delete files and never
+modify files outside the project root. If the flaky behavior is caused by the
+test itself (for example a timing assumption or test-side race), fix the test.
+Otherwise fix the application code. Do not skip, xfail, delete, or otherwise
+hide the test without fixing the root cause. Return an empty patch only if no
+code change is needed.
+"""
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... [truncated {len(text) - limit} characters] ...\n"
+
+
+def _match_inside_root(candidate: Path, project_root: Path) -> Path | None:
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(project_root.resolve())
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def _is_ignored(project_root: Path, path: Path) -> bool:
+    try:
+        relative = path.resolve().relative_to(project_root.resolve())
+    except ValueError:
+        return True
+    return any(part in IGNORED_DIRS or part.startswith(".") for part in relative.parts)
+
+
+def _module_files(base_dir: Path, module_name: str) -> list[Path]:
+    if not module_name:
+        return []
+    target = base_dir.joinpath(*module_name.split("."))
+    return [target.with_suffix(".py"), target / "__init__.py"]
+
+
+def _imported_project_files(
+    file_path: Path,
+    project_root: Path,
+    contents: str,
+) -> list[Path]:
+    try:
+        tree = ast.parse(contents)
+    except SyntaxError:
+        return []
+
+    found: list[Path] = []
+
+    def add_candidates(candidates: list[Path]) -> None:
+        for candidate in candidates:
+            if candidate.is_file() and not _is_ignored(project_root, candidate):
+                found.append(candidate.resolve())
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            bases = [project_root]
+            if (project_root / "src").is_dir():
+                bases.append(project_root / "src")
+            for alias in node.names:
+                for import_base in bases:
+                    add_candidates(_module_files(import_base, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base_dir = file_path.parent
+                for _ in range(node.level - 1):
+                    base_dir = base_dir.parent
+            else:
+                base_dir = project_root
+
+            if node.module:
+                bases = [base_dir]
+                if node.level == 0 and (project_root / "src").is_dir():
+                    bases.append(project_root / "src")
+                for import_base in bases:
+                    add_candidates(_module_files(import_base, node.module))
+                    for alias in node.names:
+                        if alias.name != "*":
+                            add_candidates(
+                                _module_files(
+                                    import_base, f"{node.module}.{alias.name}"
+                                )
+                            )
+            else:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    add_candidates(
+                        [
+                            base_dir / f"{alias.name}.py",
+                            base_dir / alias.name / "__init__.py",
+                        ]
+                    )
+    return found
+
+
+def _target_source_files(project_root: Path, target: str) -> list[Path]:
+    target_part = target.split("::", 1)[0]
+    target_path = (project_root / target_part).resolve()
+    if target_path.is_file():
+        return [target_path]
+    if target_path.is_dir():
+        return [
+            path.resolve()
+            for path in sorted(target_path.rglob("*.py"))
+            if not _is_ignored(project_root, path)
+        ]
+    return []
+
+
+def _log_source_files(project_root: Path, logs: list[tuple[str, str]]) -> list[Path]:
+    found: list[Path] = []
+    pattern = re.compile(
+        r"(?:/workspace/)?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.py)"
+    )
+    for _, content in logs:
+        for match in pattern.finditer(content):
+            relative = match.group(1).replace("\\", "/")
+            candidate = (project_root / relative).resolve()
+            if candidate.is_file() and not _is_ignored(project_root, candidate):
+                found.append(candidate)
+    return found
+
+
+def collect_source_files(
+    project_root: Path,
+    target: str,
+    logs: list[tuple[str, str]],
+) -> dict[str, str]:
+    project_root = project_root.resolve()
+    queued: list[Path] = []
+    queued.extend(_target_source_files(project_root, target))
+    queued.extend(_log_source_files(project_root, logs))
+
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    queue: deque[Path] = deque()
+
+    def enqueue(path: Path) -> None:
+        resolved = _match_inside_root(path, project_root)
+        if resolved is None or resolved in seen:
+            return
+        if not resolved.is_file() or _is_ignored(project_root, resolved):
+            return
+        seen.add(resolved)
+        ordered.append(resolved)
+        queue.append(resolved)
+
+    for path in queued:
+        enqueue(path)
+        if len(ordered) >= MAX_SOURCE_FILES:
+            break
+
+    while queue and len(ordered) < MAX_SOURCE_FILES:
+        file_path = queue.popleft()
+        try:
+            contents = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for imported in _imported_project_files(file_path, project_root, contents):
+            enqueue(imported)
+            if len(ordered) >= MAX_SOURCE_FILES:
+                break
+
+    if not ordered:
+        raise DeflakeError(
+            f"could not find source files for {target!r} under {project_root}"
+        )
+
+    sources: dict[str, str] = {}
+    total_chars = 0
+    for file_path in ordered:
+        relative = file_path.relative_to(project_root).as_posix()
+        try:
+            contents = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        contents = _truncate(contents, MAX_SOURCE_FILE_CHARS)
+        remaining = MAX_SOURCE_CHARS - total_chars
+        if remaining <= 0:
+            break
+        if len(contents) > remaining:
+            contents = _truncate(contents, remaining)
+        sources[relative] = contents
+        total_chars += len(contents)
+    return sources
+
+
+def _add_log(
+    path: Path,
+    logs: list[tuple[str, str]],
+    seen_digests: set[str],
+) -> None:
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    content = _truncate(content, MAX_LOG_CHARS)
+    digest = hashlib.sha256(content.strip().encode("utf-8")).hexdigest()
+    if digest in seen_digests:
+        return
+    seen_digests.add(digest)
+    logs.append((str(path), content))
+
+
+def load_failing_logs_from_summary(summary: dict[str, object]) -> list[tuple[str, str]]:
+    logs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    results = summary.get("results")
+    if not isinstance(results, list):
+        return logs
+    for result in results:
+        if not isinstance(result, dict) or result.get("passed"):
+            continue
+        log_file = result.get("log_file")
+        if not isinstance(log_file, str):
+            continue
+        path = Path(log_file)
+        if path.is_file():
+            _add_log(path, logs, seen)
+        if len(logs) >= MAX_LOG_FILES:
+            break
+    return logs
+
+
+def load_initial_stats_from_logs_path(logs_path: Path) -> dict[str, object]:
+    if not logs_path.is_dir():
+        return {}
+    summary_file = logs_path / "summary.json"
+    if not summary_file.is_file():
+        return {}
+    try:
+        data = json.loads(summary_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        return {}
+    stats: dict[str, object] = {}
+    for key in ("runs", "passed", "failed", "failure_rate", "failure_percentage"):
+        if key in data:
+            stats[key] = data[key]
+    return stats
+
+
+def load_logs_from_path(logs_path: Path) -> list[tuple[str, str]]:
+    logs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    if logs_path.is_file():
+        _add_log(logs_path, logs, seen)
+        return logs
+
+    if not logs_path.is_dir():
+        raise DeflakeError(f"logs path does not exist: {logs_path}")
+
+    summary_file = logs_path / "summary.json"
+    if summary_file.is_file():
+        try:
+            summary = json.loads(summary_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DeflakeError(f"could not read {summary_file}: {exc}") from exc
+        logs = load_failing_logs_from_summary(summary)
+        if logs:
+            return logs
+
+    candidates = sorted(logs_path.rglob("*.log"))
+    if not candidates:
+        raise DeflakeError(f"no failing logs found in {logs_path}")
+    for path in candidates:
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "FAILED" in content or "failed" in content or "AssertionError" in content:
+            _add_log(path, logs, seen)
+        if len(logs) >= MAX_LOG_FILES:
+            break
+    if not logs:
+        for path in candidates:
+            _add_log(path, logs, seen)
+            if len(logs) >= MAX_LOG_FILES:
+                break
+    if not logs:
+        raise DeflakeError(f"no readable failing logs found in {logs_path}")
+    return logs
+
+
+def build_user_prompt(
+    *,
+    path_arg: str,
+    test_arg: str,
+    target: str,
+    attempt_number: int,
+    max_attempts: int,
+    logs: list[tuple[str, str]],
+    sources: dict[str, str],
+    previous_attempts: list[dict[str, object]],
+) -> str:
+    lines = [
+        f"Diagnose and fix the flaky test target `{target}`.",
+        f"CLI path argument: {path_arg}",
+        f"CLI test argument: {test_arg}",
+        f"This is repair attempt {attempt_number} of {max_attempts}.",
+        "",
+        "Return a JSON object with `diagnosis` and `patch` keys. The patch must be a",
+        "unified diff relative to the project root. Do not rename or delete files.",
+    ]
+
+    if previous_attempts:
+        lines.extend(["", "# Previous attempts"])
+        for attempt in previous_attempts:
+            lines.append(f"## Attempt {attempt.get('attempt')}")
+            diagnosis = attempt.get("diagnosis")
+            if diagnosis:
+                lines.append(f"Diagnosis: {diagnosis}")
+            error = attempt.get("error")
+            if error:
+                lines.append(f"Patch/application error: {error}")
+            patch = attempt.get("patch")
+            if isinstance(patch, str) and patch.strip():
+                lines.append("Patch proposed:")
+                lines.append("```diff")
+                lines.append(_truncate(patch, MAX_PREVIOUS_PATCH_CHARS).rstrip())
+                lines.append("```")
+            verification = attempt.get("verification")
+            if isinstance(verification, dict):
+                lines.append(
+                    "Verification: "
+                    f"{verification.get('passed')}/{verification.get('runs')} passed, "
+                    f"{verification.get('failed')} failed "
+                    f"(failure rate {verification.get('failure_rate')})."
+                )
+        lines.append(
+            "The previous attempts did not reach a 0% failure rate. "
+            "Use the feedback and current source to propose a better patch."
+        )
+
+    lines.extend(["", f"# Failing logs ({len(logs)})"])
+    for index, (log_path, content) in enumerate(logs, start=1):
+        lines.append(f"## Log {index}: {log_path}")
+        lines.append("```text")
+        lines.append(content.rstrip())
+        lines.append("```")
+
+    lines.extend(["", f"# Source files ({len(sources)})"])
+    for relative_path, content in sources.items():
+        lines.append(f"## {relative_path}")
+        lines.append("```python")
+        lines.append(content.rstrip())
+        lines.append("```")
+
+    return "\n".join(lines) + "\n"
+
+
+def _write_json(path: Path, payload: dict[str, object]) -> None:
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def _verification_record(summary: dict[str, object]) -> dict[str, object]:
+    failing_logs = [
+        result["log_file"]
+        for result in summary.get("results", [])  # type: ignore[union-attr]
+        if isinstance(result, dict) and not result.get("passed") and result.get("log_file")
+    ]
+    return {
+        "runs": summary.get("runs"),
+        "passed": summary.get("passed"),
+        "failed": summary.get("failed"),
+        "failure_rate": summary.get("failure_rate"),
+        "failure_percentage": summary.get("failure_percentage"),
+        "image": summary.get("image"),
+        "output_dir": summary.get("output_dir"),
+        "summary_file": summary.get("summary_file"),
+        "failing_logs": failing_logs[:MAX_LOG_FILES],
+    }
+
+
+def fix_test(
+    *,
+    project_root: Path,
+    target: str,
+    path_arg: str,
+    test_arg: str,
+    runs: int,
+    max_attempts: int,
+    initial_runs: int,
+    logs_path: Path | None,
+    output_dir: Path,
+    llm_config: LLMConfig,
+    quiet: bool = False,
+) -> dict[str, object]:
+    project_root = project_root.resolve()
+    fix_id = (
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
+    fix_dir = output_dir.resolve() / fix_id
+    try:
+        fix_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DeflakeError(f"cannot create output directory {fix_dir}: {exc}") from exc
+    summary_path = fix_dir / "summary.json"
+    report_path = fix_dir / "report.md"
+
+    attempts: list[dict[str, object]] = []
+    summary: dict[str, object] = {
+        "path": path_arg,
+        "test": test_arg,
+        "target": target,
+        "project_root": str(project_root),
+        "runs_per_attempt": runs,
+        "max_attempts": max_attempts,
+        "initial_runs": initial_runs,
+        "success": False,
+        "fixed": False,
+        "already_passing": False,
+        "failure_rate": None,
+        "failure_percentage": None,
+        "initial_failure_rate": None,
+        "initial_failure_percentage": None,
+        "logs_source": str(logs_path) if logs_path is not None else "initial_run",
+        "output_dir": str(fix_dir),
+        "summary_file": str(summary_path),
+        "report_file": str(report_path),
+        "attempts": attempts,
+    }
+
+    def persist_summary() -> None:
+        _write_json(summary_path, summary)
+        try:
+            write_fix_report(summary, report_path)
+        except OSError as exc:
+            raise DeflakeError(f"could not write report {report_path}: {exc}") from exc
+
+    current_logs: list[tuple[str, str]]
+    last_failure_rate: float | None = None
+
+    if logs_path is not None:
+        current_logs = load_logs_from_path(logs_path)
+        if not current_logs:
+            raise DeflakeError(f"no failing logs found in {logs_path}")
+        stats = load_initial_stats_from_logs_path(logs_path)
+        if stats:
+            summary["initial_failure_rate"] = stats.get("failure_rate")
+            summary["initial_failure_percentage"] = stats.get("failure_percentage")
+            if "passed" in stats:
+                summary["initial_passed"] = stats["passed"]
+            if "failed" in stats:
+                summary["initial_failed"] = stats["failed"]
+            if "runs" in stats:
+                summary["initial_runs"] = stats["runs"]
+            rate = stats.get("failure_rate")
+            if isinstance(rate, (int, float)):
+                last_failure_rate = float(rate)
+        if not quiet:
+            print(f"Using {len(current_logs)} failing log(s) from {logs_path}", file=sys.stderr)
+    else:
+        if not quiet:
+            print(
+                f"Collecting initial failing logs with {initial_runs} run(s) ...",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def initial_progress(record: dict[str, object]) -> None:
+            if quiet:
+                return
+            run_number = int(record["run"])
+            interval = max(1, initial_runs // 5)
+            if run_number == 1 or run_number == initial_runs or run_number % interval == 0:
+                print(
+                    f"  initial run {run_number}/{initial_runs}: {record['status']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        initial_summary = collect_runs(
+            project_root=project_root,
+            target=target,
+            path=path_arg,
+            test=test_arg,
+            runs=initial_runs,
+            output_dir=fix_dir / "initial",
+            quiet=quiet,
+            progress=initial_progress,
+        )
+        initial_rate = initial_summary["failure_rate"]
+        summary["initial_failure_rate"] = initial_rate
+        summary["initial_failure_percentage"] = initial_summary["failure_percentage"]
+        summary["initial_passed"] = initial_summary["passed"]
+        summary["initial_failed"] = initial_summary["failed"]
+        summary["initial_runs"] = initial_summary["runs"]
+        summary["initial_summary_file"] = initial_summary["summary_file"]
+        if isinstance(initial_rate, (int, float)):
+            last_failure_rate = float(initial_rate)
+
+        if initial_summary["failed"] == 0:
+            summary["success"] = True
+            summary["fixed"] = True
+            summary["already_passing"] = True
+            summary["failure_rate"] = 0.0
+            summary["failure_percentage"] = 0.0
+            persist_summary()
+            if not quiet:
+                print(
+                    "The test passed all initial runs; no patch is needed.",
+                    file=sys.stderr,
+                )
+            return summary
+
+        current_logs = load_failing_logs_from_summary(initial_summary)
+        if not current_logs:
+            raise DeflakeError("initial runs failed but no failing logs were found")
+        if not quiet:
+            print(
+                f"Initial failure rate: {initial_summary['failure_percentage']}% "
+                f"({initial_summary['failed']}/{initial_summary['runs']})",
+                file=sys.stderr,
+            )
+
+    for attempt_number in range(1, max_attempts + 1):
+        attempt_dir = fix_dir / f"attempt-{attempt_number:02d}"
+        try:
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise DeflakeError(f"cannot create attempt directory {attempt_dir}: {exc}") from exc
+
+        attempt_record: dict[str, object] = {
+            "attempt": attempt_number,
+            "diagnosis": None,
+            "patch": None,
+            "changed_files": [],
+            "error": None,
+            "verification": None,
+            "prompt_file": None,
+            "response_file": None,
+            "patch_file": None,
+        }
+
+        sources = collect_source_files(
+            project_root,
+            target,
+            current_logs,
+        )
+        prompt = build_user_prompt(
+            path_arg=path_arg,
+            test_arg=test_arg,
+            target=target,
+            attempt_number=attempt_number,
+            max_attempts=max_attempts,
+            logs=current_logs,
+            sources=sources,
+            previous_attempts=attempts,
+        )
+        prompt_file = attempt_dir / "prompt.txt"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        attempt_record["prompt_file"] = str(prompt_file)
+
+        if not quiet:
+            print(
+                f"Attempt {attempt_number}/{max_attempts}: asking LLM for diagnosis and patch ...",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        raw_response = generate_patch(SYSTEM_PROMPT, prompt, llm_config)
+        response_file = attempt_dir / "response.txt"
+        response_file.write_text(raw_response, encoding="utf-8")
+        attempt_record["response_file"] = str(response_file)
+
+        try:
+            diagnosis, patch_text = parse_patch_response(raw_response)
+            attempt_record["diagnosis"] = diagnosis
+            attempt_record["patch"] = patch_text or None
+
+            if not patch_text:
+                raise PatchError("LLM returned an empty patch")
+
+            patch_file = attempt_dir / "patch.diff"
+            patch_file.write_text(patch_text + "\n", encoding="utf-8")
+            attempt_record["patch_file"] = str(patch_file)
+
+            changed_files = apply_patch(
+                patch_text,
+                project_root,
+                backup_dir=attempt_dir / "backup",
+            )
+            attempt_record["changed_files"] = changed_files
+        except (LLMError, PatchError) as exc:
+            error_message = str(exc)
+            attempt_record["error"] = error_message
+            attempts.append(attempt_record)
+            summary["failure_rate"] = last_failure_rate
+            summary["failure_percentage"] = (
+                round(last_failure_rate * 100, 2)
+                if last_failure_rate is not None
+                else None
+            )
+            persist_summary()
+            if not quiet:
+                print(
+                    f"Attempt {attempt_number}/{max_attempts} failed: {error_message}",
+                    file=sys.stderr,
+                )
+            continue
+
+        if not quiet:
+            print(
+                f"Attempt {attempt_number}/{max_attempts}: applied patch to "
+                f"{', '.join(changed_files)}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def verification_progress(record: dict[str, object]) -> None:
+            if quiet:
+                return
+            run_number = int(record["run"])
+            interval = max(1, runs // 10)
+            if run_number == 1 or run_number == runs or run_number % interval == 0:
+                print(
+                    f"  verification run {run_number}/{runs}: {record['status']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        verification = collect_runs(
+            project_root=project_root,
+            target=target,
+            path=path_arg,
+            test=test_arg,
+            runs=runs,
+            output_dir=attempt_dir / "runs",
+            quiet=quiet,
+            progress=verification_progress,
+        )
+        attempt_record["verification"] = _verification_record(verification)
+        attempts.append(attempt_record)
+
+        verification_rate = verification["failure_rate"]
+        if isinstance(verification_rate, (int, float)):
+            last_failure_rate = float(verification_rate)
+            summary["failure_rate"] = last_failure_rate
+            summary["failure_percentage"] = verification["failure_percentage"]
+
+        if verification["failed"] == 0:
+            summary["success"] = True
+            summary["fixed"] = True
+            summary["failure_rate"] = 0.0
+            summary["failure_percentage"] = 0.0
+            persist_summary()
+            if not quiet:
+                print(
+                    f"Attempt {attempt_number}/{max_attempts}: verified "
+                    f"{verification['passed']}/{verification['runs']} passed "
+                    "(0% failure rate).",
+                    file=sys.stderr,
+                )
+            return summary
+
+        current_logs = load_failing_logs_from_summary(verification)
+        if not current_logs:
+            raise DeflakeError(
+                f"verification on attempt {attempt_number} had failures but no failing logs"
+            )
+        persist_summary()
+        if not quiet:
+            print(
+                f"Attempt {attempt_number}/{max_attempts}: failure rate is "
+                f"{verification['failure_percentage']}% "
+                f"({verification['failed']}/{verification['runs']}); trying again.",
+                file=sys.stderr,
+            )
+
+    summary["success"] = False
+    summary["fixed"] = False
+    summary["failure_rate"] = last_failure_rate
+    summary["failure_percentage"] = (
+        round(last_failure_rate * 100, 2) if last_failure_rate is not None else None
+    )
+    persist_summary()
+    return summary

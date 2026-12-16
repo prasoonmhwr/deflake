@@ -1,0 +1,261 @@
+# Deflake
+
+Deflake runs a pytest target repeatedly inside Docker, records the result and
+log of every run, and prints the measured failure rate as JSON. It can also ask
+an LLM to diagnose and patch a flaky test, verify the patch by repeating the
+test inside Docker, and generate a markdown repair report. A small local web
+dashboard shows live run counts and a flake-rate chart.
+
+The bundled demo app contains an intentionally unsafe counter, and its pytest
+suite contains two intentionally probabilistic failures:
+
+- A threaded read-modify-write race, exposed on roughly 20% of runs.
+- A timing-dependent deadline assertion, exposed on roughly 20% of runs.
+
+The failure rates are approximate and can vary with platform load and thread
+scheduling. These tests are teaching fixtures, not a model for production
+testing.
+
+## Requirements
+
+- Python 3.9+
+- Docker CLI with a running Docker daemon
+
+## Install
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+This installs the `deflake` command in editable mode and installs pytest for
+running the demo suite directly on the host.
+
+## Run a test with Deflake
+
+```bash
+deflake run <path> <test> --runs 50
+```
+
+`path` is a test file or directory. `test` can be a bare test name or a pytest
+node ID. For example:
+
+```bash
+deflake run demo/tests/test_flaky.py \
+  test_counter_is_safe_for_concurrent_updates --runs 50
+
+deflake run demo/tests \
+  test_flaky.py::test_operation_finishes_before_deadline --runs 50
+
+deflake run . \
+  demo/tests/test_flaky.py::test_counter_is_safe_for_concurrent_updates --runs 10
+```
+
+For a directory and a bare test name, Deflake locates the test file if the name
+is unique within that directory.
+
+The first invocation builds a local image based on `python:<major>.<minor>-slim`
+with pytest (and the project's `requirements.txt`, when present) installed.
+Each run starts a fresh container with the project mounted read-only at
+`/workspace` and runs:
+
+```bash
+python -m pytest -p no:cacheprovider --color=no -q <target>
+```
+
+Progress is written to stderr. Stdout contains only the JSON summary:
+
+```json
+{
+  "path": "demo/tests/test_flaky.py",
+  "test": "test_counter_is_safe_for_concurrent_updates",
+  "target": "demo/tests/test_flaky.py::test_counter_is_safe_for_concurrent_updates",
+  "project_root": "/path/to/deflake",
+  "runs": 50,
+  "passed": 39,
+  "failed": 11,
+  "failure_rate": 0.22,
+  "failure_percentage": 22.0,
+  "image": "deflake-pytest:...",
+  "output_dir": "/path/to/deflake/.deflake/runs/20261216T143345Z-0a8dc1f1",
+  "summary_file": "/path/to/deflake/.deflake/runs/20261216T143345Z-0a8dc1f1/summary.json",
+  "results": [
+    {
+      "run": 1,
+      "status": "passed",
+      "passed": true,
+      "exit_code": 0,
+      "duration_seconds": 0.59,
+      "log_file": "/path/to/deflake/.deflake/runs/20261216T143345Z-0a8dc1f1/run-001.log"
+    }
+  ]
+}
+```
+
+`failure_rate` is the fraction of failed runs in the range 0 to 1.
+`failure_percentage` is the same value as a percentage. Each run's pass/fail
+record and pytest output are stored under `.deflake/runs/<run-id>/` as
+`run-NNN.log`, with the latest `summary.json` updated after every run.
+
+The command exits with status 0 after all requested runs complete, even when
+the test fails; it exits nonzero for operational errors such as a missing path,
+an unresolvable test target, or an unavailable Docker daemon.
+
+## CLI options
+
+```text
+deflake run <path> <test> --runs 50 [--output-dir .deflake/runs] [--quiet]
+```
+
+- `--runs N` - number of container runs (default: 10)
+- `--output-dir DIR` - base directory for run artifacts
+- `--quiet` - suppress progress messages on stderr
+
+## Automatically fix a flaky test
+
+```bash
+deflake fix <path> <test>
+```
+
+`deflake fix` uses the same path and test selectors as `deflake run`. By
+default it works through up to 5 attempts and runs the test 200 times after
+each proposed patch.
+
+1. It gathers failing logs. Pass `--logs` with an existing run artifact
+   directory or log file to reuse logs; otherwise it runs the test
+   `--initial-runs` times (default: 50) to collect failing examples.
+2. It gathers the test file, source files referenced in tracebacks, and
+   project modules reachable through Python imports.
+3. It sends the failing logs, source, and any previous attempts to the
+   configured LLM and asks for a JSON response containing `diagnosis` and a
+   unified diff `patch`.
+4. It validates and applies the patch inside the project root, saving a backup
+   of changed files under the attempt directory.
+5. It runs the test 200 times in Docker. If the failure rate is 0%, `fix` stops
+   successfully; otherwise it uses the new failing logs and current source for
+   the next attempt, up to 5 attempts.
+
+The command prints a JSON summary containing `success`, `fixed`,
+`failure_rate`, `initial_failure_rate`, `report_file`, and per-attempt details.
+It exits 0 when the failure rate reaches 0% and 1 when all attempts are
+exhausted or an operational error occurs. Applied patches remain in the working
+tree so they can be inspected; every patch, backup, prompt, LLM response, and
+verification log is saved under `.deflake/fixes/<fix-id>/`.
+
+### Markdown report
+
+Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
+`report_file` in the JSON summary). The report contains:
+
+- The diagnosis from the successful or final patch attempt
+- The unified diff that was applied
+- Before and after failure rates with pass/run counts
+- An attempt-by-attempt history and artifact paths
+
+Example:
+
+```bash
+deflake fix demo/tests/test_flaky.py \
+  test_counter_is_safe_for_concurrent_updates
+
+deflake fix demo/tests/test_flaky.py \
+  test_operation_finishes_before_deadline \
+  --logs .deflake/runs/<run-id> --runs 200 --attempts 5
+```
+
+### LLM configuration
+
+Deflake calls the Fireworks OpenAI-compatible Chat Completions API at
+`https://api.fireworks.ai/inference/v1/chat/completions` using Nexus Auto.
+The Fireworks API key comes from the `FIREWORKS_API_KEY` environment variable:
+
+```bash
+export FIREWORKS_API_KEY="fw_..."
+```
+
+The model ID lives in the repository's [deflake.toml](deflake.toml):
+
+```toml
+[llm]
+model = "auto"
+```
+
+`auto` is the Nexus Auto model ID. See the Fireworks documentation for
+[Nexus Auto](https://docs.fireworks.ai/nexus/auto) and
+[APIs and SDKs](https://docs.fireworks.ai/nexus/apis-and-sdks).
+
+Config file discovery checks:
+
+1. `--config PATH`
+2. `DEFLAKE_CONFIG` environment variable
+3. `deflake.toml` (or `.deflake.toml`) in the project root
+4. `deflake.toml` (or `.deflake.toml`) in the current directory
+5. `deflake.toml` next to the Deflake package
+
+`DEFLAKE_LLM_TIMEOUT` controls the request timeout in seconds (default: 120).
+`--model MODEL` overrides the config file model for one invocation. For
+testing or a compatible gateway, `DEFLAKE_LLM_BASE_URL` can override the
+Fireworks base URL.
+
+### `fix` options
+
+```text
+deflake fix <path> <test> [--logs PATH] [--runs 200] [--attempts 5]
+            [--initial-runs 50] [--output-dir .deflake/fixes]
+            [--config PATH] [--model MODEL] [--quiet]
+```
+
+- `--logs PATH` - existing run directory or log file containing failing logs
+- `--runs N` - verification runs after each patch (default: 200)
+- `--attempts N` - maximum LLM patch attempts (default: 5)
+- `--initial-runs N` - runs used to collect initial failing logs when `--logs`
+  is omitted (default: 50)
+- `--output-dir DIR` - base directory for fix artifacts (default:
+  `.deflake/fixes`)
+- `--config PATH` - path to `deflake.toml` containing the model ID
+- `--model MODEL` - Fireworks model override for this invocation
+- `--quiet` - suppress progress messages on stderr
+
+## Local web dashboard
+
+Start the dashboard in one terminal and run `deflake run` or `deflake fix` in
+another:
+
+```bash
+deflake dashboard
+```
+
+Then open <http://127.0.0.1:8000>. The dashboard polls the local artifact
+directory every second and shows:
+
+- Aggregate live counts: total completed runs, passed, failed, and failure rate
+- Per-session progress, including a `running` badge while a run is in progress
+- A selectable flake-rate chart plotting cumulative failure rate per run for the
+  chosen session
+
+No external network resources are required; the HTML, CSS, JavaScript, and SVG
+chart are served by the local Python process.
+
+Options:
+
+```text
+deflake dashboard [--host 127.0.0.1] [--port 8000] [--artifacts-dir .deflake]
+```
+
+- `--host HOST` - interface to bind (default: `127.0.0.1`)
+- `--port PORT` - port to listen on; use `0` for an ephemeral port (default:
+  `8000`)
+- `--artifacts-dir DIR` - directory to scan for run/fix `summary.json` files
+  (default: `.deflake`). Point this at your custom `--output-dir` if you do not
+  use `.deflake`.
+
+The dashboard also exposes `GET /api/state` for the current aggregate and
+session data and `GET /healthz` for a simple health check.
+
+## Run the demo without Docker
+
+```bash
+python -m demo.app
+python -m pytest demo/tests
+```
+
+Failures are expected when running the flaky suite directly.
