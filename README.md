@@ -6,11 +6,14 @@ an LLM to diagnose and patch a flaky test, verify the patch by repeating the
 test inside Docker, and generate a markdown repair report. A small local web
 dashboard shows live run counts and a flake-rate chart.
 
-The bundled demo app contains an intentionally unsafe counter, and its pytest
+The bundled demo app contains an intentionally unsafe counter and a simulated
+cache lookup that takes a blocking slow path on roughly 20% of calls. Its pytest
 suite contains two intentionally probabilistic failures:
 
 - A threaded read-modify-write race, exposed on roughly 20% of runs.
-- A timing-dependent deadline assertion, exposed on roughly 20% of runs.
+- A timing-dependent deadline assertion around the slow cache path, exposed on
+  roughly 20% of runs. The test itself has no randomness; it asserts a fixed
+  deadline.
 
 The failure rates are approximate and can vary with platform load and thread
 scheduling. These tests are teaching fixtures, not a model for production
@@ -126,16 +129,20 @@ each proposed patch.
 2. It gathers the test file, source files referenced in tracebacks, and
    project modules reachable through Python imports.
 3. It sends the failing logs, source, and any previous attempts to the
-   configured LLM and asks for a JSON response containing `diagnosis` and a
-   unified diff `patch`.
-4. It validates and applies the patch inside the project root, saving a backup
-   of changed files under the attempt directory.
-5. It runs the test 200 times in Docker. If the failure rate is 0%, `fix` stops
-   successfully; otherwise it uses the new failing logs and current source for
-   the next attempt, up to 5 attempts.
+   configured LLM and asks for a JSON response containing `diagnosis`,
+   `fix_type`, `confidence`, and a unified diff `patch`. Patch mechanics are
+   kept out of the diagnosis field.
+4. It validates and applies the patch inside the project root, recomputing hunk
+   counts and tolerating shifted hunk positions, and saves a backup of changed
+   files under the attempt directory.
+5. It runs the test 200 times in Docker using about 8 parallel containers. If
+   the failure rate is 0%, `fix` stops successfully; otherwise it uses the new
+   failing logs and current source for the next attempt, up to 5 attempts. The
+   speedup is logged and recorded in the summary.
 
 The command prints a JSON summary containing `success`, `fixed`,
-`failure_rate`, `initial_failure_rate`, `report_file`, and per-attempt details.
+`failure_rate`, `initial_failure_rate`, `report_file`, parallel worker and
+speedup details, and per-attempt details.
 It exits 0 when the failure rate reaches 0% and 1 when all attempts are
 exhausted or an operational error occurs. Applied patches remain in the working
 tree so they can be inspected; every patch, backup, prompt, LLM response, and
@@ -148,13 +155,17 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 
 - The diagnosis and fix type (`app fix` or `test change`) from the successful
   or final patch attempt, with a **Needs human review** warning for test changes
+- An **Assertion modified** warning if the patch changes an assert line or
+  loosens a numeric threshold
 - The unified diff that was applied
 - Before and after failure rates with failed/run counts (for example,
   `16.0% (8/50 failed)`)
 - An excerpt of the initial failing assertion
 - Per-attempt results, actual errors, model name, LLM latency, token counts,
   and total elapsed time
-- A one-line confidence note and a command to reproduce the original failure
+- A confidence note based on verification run count and fix type (capped at
+  **Medium** for test changes), plus the rule-of-three 95% upper bound
+- A command to reproduce the original failure
 - Attempt history and artifact paths, all relative to the project root
 
 Example:

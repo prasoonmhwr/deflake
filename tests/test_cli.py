@@ -67,6 +67,9 @@ def test_cli_records_runs_and_reports_failure_rate(tmp_path, monkeypatch, capsys
     assert summary["failed"] == 4
     assert summary["failure_rate"] == 1.0
     assert summary["failure_percentage"] == 100.0
+    assert summary["workers"] == 4
+    assert summary["wall_seconds"] > 0
+    assert summary["speedup"] > 0
     assert len(summary["results"]) == 4
 
     for run_number, result in enumerate(summary["results"], start=1):

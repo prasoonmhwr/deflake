@@ -2,7 +2,7 @@ import random
 import threading
 import time
 
-from demo.app import Counter
+from demo.app import Counter, get_cached_value
 
 
 def test_counter_is_safe_for_concurrent_updates() -> None:
@@ -29,9 +29,8 @@ def test_counter_is_safe_for_concurrent_updates() -> None:
 
 
 def test_operation_finishes_before_deadline() -> None:
-    delay = random.uniform(0.0, 0.05)
     started_at = time.perf_counter()
-    time.sleep(delay)
+    get_cached_value("report")
     elapsed = time.perf_counter() - started_at
 
-    assert elapsed < 0.044
+    assert elapsed < 0.04

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -36,6 +37,7 @@ IGNORED_DIRS = {
     "venv",
 }
 PYTEST_SPEC = "pytest>=8.0"
+DEFAULT_MAX_WORKERS = 8
 
 
 class DeflakeError(RuntimeError):
@@ -381,6 +383,7 @@ def collect_runs(
     output_dir: Path,
     quiet: bool = False,
     progress: Callable[[dict[str, object]], None] | None = None,
+    max_workers: int = DEFAULT_MAX_WORKERS,
 ) -> dict[str, object]:
     if runs < 1:
         raise DeflakeError("runs must be at least 1")
@@ -401,6 +404,7 @@ def collect_runs(
         raise DeflakeError(f"cannot create output directory {artifact_dir}: {exc}") from exc
     summary_path = artifact_dir / "summary.json"
 
+    workers = max(1, min(max_workers, runs))
     results: list[dict[str, object]] = []
     passed = 0
     failed = 0
@@ -414,6 +418,10 @@ def collect_runs(
         "failed": 0,
         "failure_rate": 0.0,
         "failure_percentage": 0.0,
+        "workers": workers,
+        "wall_seconds": 0.0,
+        "sum_run_seconds": 0.0,
+        "speedup": 1.0,
         "image": image_tag,
         "output_dir": str(artifact_dir),
         "summary_file": str(summary_path),
@@ -422,7 +430,10 @@ def collect_runs(
 
     log_width = max(3, len(str(runs)))
     command = _docker_run_command(docker, image_tag, project_root, target)
-    for run_number in range(1, runs + 1):
+    results_by_run: dict[int, dict[str, object]] = {}
+    total_run_seconds = 0.0
+
+    def execute_run(run_number: int) -> tuple[int, int, str, float]:
         started = time.monotonic()
         completed = subprocess.run(
             command,
@@ -433,43 +444,85 @@ def collect_runs(
             errors="replace",
         )
         duration_seconds = round(time.monotonic() - started, 4)
-        log_output = completed.stdout or ""
-        log_file = artifact_dir / f"run-{run_number:0{log_width}d}.log"
-        log_file.write_text(log_output, encoding="utf-8")
+        return run_number, completed.returncode, completed.stdout or "", duration_seconds
 
-        if completed.returncode in (125, 126, 127):
-            raise DeflakeError(
-                f"Docker failed on run {run_number} (exit {completed.returncode}). "
-                f"See {log_file}:\n{log_output.strip()}"
-            )
-        if completed.returncode in (4, 5):
-            raise DeflakeError(
-                f"pytest could not run {target!r} on run {run_number} "
-                f"(exit {completed.returncode}). See {log_file}:\n{log_output.strip()}"
-            )
+    run_started = time.monotonic()
+    executor = ThreadPoolExecutor(max_workers=workers)
+    futures = {}
+    try:
+        for run_number in range(1, runs + 1):
+            futures[executor.submit(execute_run, run_number)] = run_number
+        for future in as_completed(futures):
+            run_number = futures[future]
+            try:
+                run_number, returncode, log_output, duration_seconds = future.result()
+            except Exception as exc:
+                for pending in futures:
+                    pending.cancel()
+                raise DeflakeError(f"run {run_number} failed: {exc}") from exc
 
-        is_passed = completed.returncode == 0
-        if is_passed:
-            passed += 1
-        else:
-            failed += 1
+            log_file = artifact_dir / f"run-{run_number:0{log_width}d}.log"
+            log_file.write_text(log_output, encoding="utf-8")
 
-        record: dict[str, object] = {
-            "run": run_number,
-            "status": "passed" if is_passed else "failed",
-            "passed": is_passed,
-            "exit_code": completed.returncode,
-            "duration_seconds": duration_seconds,
-            "log_file": str(log_file),
-        }
-        results.append(record)
-        summary["passed"] = passed
-        summary["failed"] = failed
-        summary["failure_rate"] = round(failed / runs, 6)
-        summary["failure_percentage"] = round((failed / runs) * 100, 2)
-        _write_summary(summary_path, summary)
+            if returncode in (125, 126, 127):
+                for pending in futures:
+                    pending.cancel()
+                raise DeflakeError(
+                    f"Docker failed on run {run_number} (exit {returncode}). "
+                    f"See {log_file}:\n{log_output.strip()}"
+                )
+            if returncode in (4, 5):
+                for pending in futures:
+                    pending.cancel()
+                raise DeflakeError(
+                    f"pytest could not run {target!r} on run {run_number} "
+                    f"(exit {returncode}). See {log_file}:\n{log_output.strip()}"
+                )
 
-        if progress is not None:
-            progress(record)
+            is_passed = returncode == 0
+            if is_passed:
+                passed += 1
+            else:
+                failed += 1
+            total_run_seconds += duration_seconds
 
+            record: dict[str, object] = {
+                "run": run_number,
+                "status": "passed" if is_passed else "failed",
+                "passed": is_passed,
+                "exit_code": returncode,
+                "duration_seconds": duration_seconds,
+                "log_file": str(log_file),
+            }
+            results_by_run[run_number] = record
+            summary["results"] = [
+                results_by_run[key] for key in sorted(results_by_run)
+            ]
+            summary["passed"] = passed
+            summary["failed"] = failed
+            summary["failure_rate"] = round(failed / runs, 6)
+            summary["failure_percentage"] = round((failed / runs) * 100, 2)
+            _write_summary(summary_path, summary)
+
+            if progress is not None:
+                progress(record)
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    wall_seconds = round(time.monotonic() - run_started, 4)
+    summary["wall_seconds"] = wall_seconds
+    summary["sum_run_seconds"] = round(total_run_seconds, 4)
+    speedup = (
+        round(total_run_seconds / wall_seconds, 2) if wall_seconds > 0 else 1.0
+    )
+    summary["speedup"] = speedup
+    _write_summary(summary_path, summary)
+    if not quiet:
+        print(
+            f"Completed {runs} run(s) in {wall_seconds:.2f}s with {workers} "
+            f"parallel container(s) (sum of run times {total_run_seconds:.2f}s, "
+            f"speedup {speedup:.2f}x)",
+            file=sys.stderr,
+            flush=True,
+        )
     return summary

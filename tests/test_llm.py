@@ -142,3 +142,52 @@ def test_parse_patch_result_reads_fix_type_and_confidence() -> None:
     assert parsed.fix_type == "test change"
     assert parsed.confidence == "medium"
     assert parsed.patch.startswith("--- a/x.py")
+
+
+def test_parse_patch_result_extracts_diff_and_cleans_diagnosis() -> None:
+    diagnosis_with_diff = (
+        "The deadline includes a blocking cache miss.\n\n"
+        "```diff\n"
+        "--- a/demo/tests/test_flaky.py\n"
+        "+++ b/demo/tests/test_flaky.py\n"
+        "@@ -1 +1 @@\n"
+        "-assert elapsed < 0.04\n"
+        "+assert elapsed < 0.5\n"
+        "```\n"
+    )
+    parsed = parse_patch_result(
+        json.dumps(
+            {
+                "diagnosis": diagnosis_with_diff,
+                "fix_type": "test change",
+                "confidence": "medium",
+                "patch": "",
+            }
+        )
+    )
+    assert parsed.patch.startswith("--- a/demo/tests/test_flaky.py")
+    assert "@@" in parsed.patch
+    assert "The deadline includes a blocking cache miss." in parsed.diagnosis
+    assert "@@" not in parsed.diagnosis
+    assert "--- a/" not in parsed.diagnosis
+
+
+def test_parse_patch_result_removes_embedded_patch_from_diagnosis() -> None:
+    parsed = parse_patch_result(
+        json.dumps(
+            {
+                "diagnosis": (
+                    "The lock is missing.\n"
+                    "--- a/demo/app.py\n"
+                    "+++ b/demo/app.py\n"
+                    "@@ -1 +1 @@\n"
+                    "-old\n"
+                    "+new\n"
+                ),
+                "fix_type": "app fix",
+                "patch": "--- a/demo/app.py\n+++ b/demo/app.py\n@@ -1 +1 @@\n-old\n+new",
+            }
+        )
+    )
+    assert parsed.diagnosis == "The lock is missing."
+    assert "@@" not in parsed.diagnosis

@@ -208,6 +208,75 @@ def generate_patch(
     return _call_fireworks(config, system_prompt, user_prompt)
 
 
+_FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+
+
+def _looks_like_diff(text: str) -> bool:
+    return bool(
+        re.search(r"(?m)^(?:diff --git |--- |\+\+\+ |@@ )", text)
+        or ("@@" in text and "--- " in text and "+++ " in text)
+    )
+
+
+def _extract_diff_from_text(text: str) -> tuple[str | None, str]:
+    """Separate an embedded unified diff from prose."""
+    for match in _FENCED_BLOCK_RE.finditer(text):
+        block = match.group(1)
+        if _looks_like_diff(block):
+            cleaned = (text[: match.start()] + text[match.end() :]).strip()
+            return block.strip(), cleaned
+
+    lines = text.splitlines()
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if line.startswith("diff --git ") or (
+            line.startswith("--- ")
+            and index + 1 < len(lines)
+            and lines[index + 1].startswith("+++ ")
+        ):
+            start = index
+            break
+    if start is None:
+        return None, text.strip()
+
+    diff_lines: list[str] = []
+    for line in lines[start:]:
+        if (
+            line.startswith(("diff --git ", "--- ", "+++ ", "@@", "\\ No newline", "index "))
+            or line.startswith((" ", "+", "-"))
+            or line == ""
+        ):
+            diff_lines.append(line)
+        else:
+            break
+    while diff_lines and not diff_lines[-1].strip():
+        diff_lines.pop()
+    candidate = "\n".join(diff_lines).strip()
+    if not _looks_like_diff(candidate) or "@@" not in candidate:
+        return None, text.strip()
+    cleaned = "\n".join(lines[:start]).strip()
+    return candidate, cleaned
+
+
+def _strip_patch_mechanics(diagnosis: str, patch: str) -> str:
+    text = diagnosis.strip()
+    if patch.strip():
+        text = text.replace(patch.strip(), "")
+    text = _FENCED_BLOCK_RE.sub(
+        lambda match: "" if _looks_like_diff(match.group(1)) else match.group(0),
+        text,
+    )
+    kept: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^(diff --git |--- |\+\+\+ |@@ )", stripped):
+            continue
+        if stripped.startswith("```"):
+            continue
+        kept.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
 def parse_patch_result(text: str) -> ParsedPatch:
     """Extract diagnosis, patch, fix type, and confidence from the LLM JSON."""
     cleaned = text.strip()
@@ -258,8 +327,15 @@ def parse_patch_result(text: str) -> ParsedPatch:
     if patch_lines and patch_lines[-1].strip() == "```":
         patch_lines = patch_lines[:-1]
     patch = "\n".join(patch_lines).strip()
+    diagnosis = diagnosis.strip()
+
+    embedded_diff, diagnosis_without_diff = _extract_diff_from_text(diagnosis)
+    if not patch and embedded_diff:
+        patch = embedded_diff
+    diagnosis = _strip_patch_mechanics(diagnosis_without_diff, patch)
+
     return ParsedPatch(
-        diagnosis=diagnosis.strip(),
+        diagnosis=diagnosis,
         patch=patch,
         fix_type=raw_fix_type.strip() if isinstance(raw_fix_type, str) and raw_fix_type.strip() else None,
         confidence=raw_confidence.strip() if isinstance(raw_confidence, str) and raw_confidence.strip() else None,

@@ -55,6 +55,26 @@ def _resolve_target(project_root: Path, relative_path: str) -> Path:
     return target
 
 
+def _is_file_header(lines: list[str], index: int) -> bool:
+    line = lines[index]
+    return line.startswith("diff --git ") or (
+        line.startswith("--- ")
+        and index + 1 < len(lines)
+        and lines[index + 1].startswith("+++ ")
+    )
+
+
+def _next_header_index(lines: list[str], index: int) -> int | None:
+    cursor = index
+    while cursor < len(lines) and not lines[cursor].strip():
+        cursor += 1
+    if cursor >= len(lines):
+        return cursor
+    if _HUNK_RE.match(lines[cursor]) or _is_file_header(lines, cursor):
+        return cursor
+    return None
+
+
 def _parse_hunk(lines: list[str], index: int) -> tuple[tuple[int, list[str], list[str]], int]:
     header = lines[index]
     match = _HUNK_RE.match(header)
@@ -62,56 +82,42 @@ def _parse_hunk(lines: list[str], index: int) -> tuple[tuple[int, list[str], lis
         raise PatchError(f"malformed hunk header: {header!r}")
 
     old_start = int(match.group(1))
-    old_count = int(match.group(2)) if match.group(2) is not None else 1
-    new_count = int(match.group(4)) if match.group(4) is not None else 1
     index += 1
-
     old_lines: list[str] = []
     new_lines: list[str] = []
-    old_seen = 0
-    new_seen = 0
 
-    while index < len(lines) and (old_seen < old_count or new_seen < new_count):
-        body = lines[index]
-        if body.startswith("\\ No newline at end of file"):
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("\\ No newline at end of file"):
             index += 1
             continue
-        if (
-            _HUNK_RE.match(body)
-            or body.startswith("diff --git ")
-            or (
-                body.startswith("--- ")
-                and index + 1 < len(lines)
-                and lines[index + 1].startswith("+++ ")
-            )
-        ):
+        if _HUNK_RE.match(line) or _is_file_header(lines, index):
             break
-        if body == "":
+        if line == "":
+            header_index = _next_header_index(lines, index)
+            if header_index is not None:
+                index = header_index
+                break
             body = " "
+        else:
+            body = line
 
         prefix = body[0]
+        if prefix not in (" ", "+", "-"):
+            # Ignore any trailing prose, but do not loop forever on malformed data.
+            break
         content = body[1:]
         if prefix == " ":
             old_lines.append(content)
             new_lines.append(content)
-            old_seen += 1
-            new_seen += 1
         elif prefix == "-":
             old_lines.append(content)
-            old_seen += 1
-        elif prefix == "+":
-            new_lines.append(content)
-            new_seen += 1
         else:
-            raise PatchError(f"malformed hunk line: {body!r}")
+            new_lines.append(content)
         index += 1
 
-    if old_seen != old_count or new_seen != new_count:
-        raise PatchError(
-            f"hunk line count mismatch: expected -{old_count}/+{new_count}, "
-            f"got -{old_seen}/+{new_seen}"
-        )
-
+    if not old_lines and not new_lines:
+        raise PatchError(f"hunk at line {header!r} contains no lines")
     while index < len(lines) and lines[index].startswith("\\ No newline at end of file"):
         index += 1
     return (old_start, old_lines, new_lines), index
@@ -189,15 +195,13 @@ def _apply_hunks(
             if 0 <= expected <= max_start and lines[expected : expected + old_count] == old_block:
                 position = expected
             else:
-                for delta in range(1, len(lines) + 1):
-                    for candidate in (expected - delta, expected + delta):
-                        if (
-                            0 <= candidate <= max_start
-                            and lines[candidate : candidate + old_count] == old_block
-                        ):
-                            position = candidate
-                            break
-                    if position != -1:
+                candidates = sorted(
+                    range(max_start + 1),
+                    key=lambda candidate: abs(candidate - expected),
+                )
+                for candidate in candidates:
+                    if lines[candidate : candidate + old_count] == old_block:
+                        position = candidate
                         break
             if position == -1:
                 raise PatchError(
@@ -211,6 +215,77 @@ def _apply_hunks(
     if had_trailing_newline and lines:
         result += "\n"
     return result
+
+
+_THRESHOLD_RE = re.compile(r"([<>]=?|==|!=)\s*(-?(?:\d+\.\d+|\d+))")
+_NUMBER_RE = re.compile(r"-?(?:\d+\.\d+|\d+)")
+_THRESHOLD_WORD_RE = re.compile(
+    r"\b(?:deadline|timeout|limit|threshold|budget|max_|min_|wait)\w*\b",
+    re.IGNORECASE,
+)
+
+
+def _numeric_thresholds(line: str) -> list[tuple[str, float]]:
+    return [(match.group(1), float(match.group(2))) for match in _THRESHOLD_RE.finditer(line)]
+
+
+def _line_template(line: str) -> str:
+    return re.sub(r"-?\d+(?:\.\d+)?", "<N>", line.strip())
+
+
+def _threshold_assignment_loosened(old_line: str, new_line: str) -> bool:
+    if not _THRESHOLD_WORD_RE.search(old_line) and not _THRESHOLD_WORD_RE.search(new_line):
+        return False
+    old_numbers = [float(value) for value in _NUMBER_RE.findall(old_line)]
+    new_numbers = [float(value) for value in _NUMBER_RE.findall(new_line)]
+    if len(old_numbers) != len(new_numbers):
+        return False
+    lower_bound = bool(re.search(r"\bmin_|\bfloor", old_line, re.IGNORECASE))
+    for old_value, new_value in zip(old_numbers, new_numbers):
+        if old_value == new_value:
+            continue
+        if lower_bound:
+            return new_value < old_value
+        return new_value > old_value
+    return False
+
+
+def patch_modifies_assertion(patch_text: str) -> bool:
+    """Return True if a patch edits an assert line or loosens a numeric bound."""
+    text = _strip_code_fence(patch_text).replace("\r\n", "\n").replace("\r", "\n")
+    removed: list[str] = []
+    added: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(("--- ", "+++ ", "diff --git ", "@@", "\\ No newline")):
+            continue
+        if line.startswith("-"):
+            removed.append(line[1:])
+        elif line.startswith("+"):
+            added.append(line[1:])
+
+    if any(re.search(r"\bassert\b", line) for line in removed + added):
+        return True
+
+    for old_line in removed:
+        old_template = _line_template(old_line)
+        old_thresholds = _numeric_thresholds(old_line)
+        for new_line in added:
+            if _line_template(new_line) != old_template:
+                continue
+            if old_thresholds:
+                new_thresholds = _numeric_thresholds(new_line)
+                for (old_op, old_value), (new_op, new_value) in zip(
+                    old_thresholds, new_thresholds
+                ):
+                    if old_op != new_op:
+                        continue
+                    if old_op in ("<", "<=") and new_value > old_value:
+                        return True
+                    if old_op in (">", ">=") and new_value < old_value:
+                        return True
+            if _threshold_assignment_loosened(old_line, new_line):
+                return True
+    return False
 
 
 def apply_patch(

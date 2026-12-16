@@ -82,6 +82,9 @@ def test_report_shows_failed_counts_fix_type_metadata_and_relative_paths() -> No
     assert "15.50s" in report
     assert "E       assert 1 == 2" in report
     assert "deflake run demo/tests/test_flaky.py test_counter_is_safe_for_concurrent_updates --runs 50" in report
+    assert "**Confidence:** High confidence" in report
+    assert "1.5% upper bound at 95% confidence (rule of three: 3/200" in report
+    assert "Assertion modified" not in report
     assert "/abs/project" not in report
     assert "`.deflake/fixes/fix-1/report.md`" in report
 
@@ -92,6 +95,36 @@ def test_report_warns_for_test_change_and_model_fix_type() -> None:
     assert "**Fix type:** test change" in report
     assert "**Needs human review:**" in report
     assert "changes test code" in report
+    assert "**Confidence:** Medium confidence" in report
+    assert "capped at Medium for test changes" in report
+    assert "High confidence" not in report
+
+
+def test_report_lowers_confidence_for_small_verification_count() -> None:
+    summary = make_summary()
+    summary["attempts"][1]["verification"]["runs"] = 20
+    summary["attempts"][1]["verification"]["passed"] = 20
+
+    report = render_fix_report(summary)
+
+    assert "**Confidence:** Low confidence" in report
+    assert "15.0% upper bound at 95% confidence (rule of three: 3/20" in report
+
+
+def test_report_warns_when_patch_modifies_assertion() -> None:
+    summary = make_summary()
+    summary["attempts"][1]["patch"] = (
+        "--- a/demo/tests/test_flaky.py\n"
+        "+++ b/demo/tests/test_flaky.py\n"
+        "@@ -1 +1 @@\n"
+        "-    assert elapsed < 0.04\n"
+        "+    assert elapsed < 0.05\n"
+    )
+
+    report = render_fix_report(summary)
+
+    assert "**Assertion modified:**" in report
+    assert "assert line or loosens a numeric threshold" in report
 
 
 def test_report_infers_test_change_for_test_only_patch_without_fix_type() -> None:

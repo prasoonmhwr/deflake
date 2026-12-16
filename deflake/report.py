@@ -5,6 +5,8 @@ import shlex
 from pathlib import Path
 from typing import Any
 
+from deflake.patch import patch_modifies_assertion
+
 
 def _format_failure_rate(
     rate: Any,
@@ -120,44 +122,95 @@ def _attempt_error_text(attempt: dict[str, Any]) -> str:
     return "-"
 
 
-def _confidence_note(
+def _verification_counts(verification: dict[str, Any] | None) -> tuple[int, int]:
+    if not isinstance(verification, dict):
+        return 0, 0
+    runs = verification.get("runs")
+    failed = verification.get("failed")
+    if not isinstance(runs, int):
+        runs = 0
+    if not isinstance(failed, int) and isinstance(verification.get("passed"), int):
+        failed = runs - verification["passed"]
+    if not isinstance(failed, int):
+        failed = 0
+    return max(runs, 0), max(failed, 0)
+
+
+def _confidence_assessment(
     summary: dict[str, Any],
     primary: dict[str, Any] | None,
     verification: dict[str, Any] | None,
-) -> str:
+    fix_type: str,
+    initial_runs: Any,
+) -> tuple[str, str]:
     attempts = summary.get("attempts")
     attempts_used = len(attempts) if isinstance(attempts, list) else 0
+    runs, failed = _verification_counts(verification)
+
     if summary.get("already_passing"):
-        base = "High confidence: the test passed all initial runs, so no patch was required."
-    elif summary.get("success") or summary.get("fixed"):
-        if isinstance(verification, dict):
-            base = (
-                f"High confidence: verification passed {verification.get('runs')} run(s) "
-                "with 0 failed runs."
-            )
-        else:
-            base = "High confidence: Deflake reported the fix as successful."
-    elif isinstance(verification, dict):
-        rate_text = _format_failure_rate(
-            verification.get("failure_rate"),
-            verification.get("failure_percentage"),
-            verification.get("failed"),
-            verification.get("runs"),
+        initial_count = initial_runs if isinstance(initial_runs, int) else 0
+        failed = 0
+        runs = max(initial_count, 0)
+        reason = (
+            f"{runs} initial run(s) passed with 0 failures; no patch was required"
         )
-        base = (
-            f"Low confidence: the failure rate remained {rate_text} after "
-            f"{attempts_used} attempt(s)."
+    elif summary.get("success") or summary.get("fixed"):
+        if runs > 0:
+            reason = f"{failed}/{runs} failed verification runs; fix type: {fix_type}"
+        else:
+            reason = "no verification runs were completed"
+    elif runs > 0:
+        reason = (
+            f"failure rate remained {failed}/{runs} failed runs after "
+            f"{attempts_used} attempt(s); fix type: {fix_type}"
         )
     else:
-        base = "Low confidence: no verification run completed."
+        reason = "no verification run completed"
+
+    if runs >= 200:
+        level = "High"
+    elif runs >= 50:
+        level = "Medium"
+    else:
+        level = "Low"
+
+    if not (summary.get("success") or summary.get("fixed") or summary.get("already_passing")):
+        level = "Low"
+    elif failed > 0:
+        level = "Low"
+
+    capped = False
+    if fix_type.lower() == "test change" and level == "High":
+        level = "Medium"
+        capped = True
+
+    note = f"{level} confidence: {reason}."
+    if capped:
+        note = note.rstrip(".") + " (capped at Medium for test changes)."
 
     if primary is not None and isinstance(primary.get("confidence"), str):
         model_note = " ".join(primary["confidence"].split())
         if model_note:
             if len(model_note) > 220:
                 model_note = model_note[:217].rstrip() + "..."
-            base = f"{base} Model note: {model_note}"
-    return " ".join(base.split())
+            note = f"{note} Model note: {model_note}"
+    return level, " ".join(note.split())
+
+
+def _rule_of_three_text(verification: dict[str, Any] | None) -> str:
+    runs, failed = _verification_counts(verification)
+    if runs <= 0:
+        return "not available (no verification runs completed)"
+    if failed == 0:
+        upper_bound = (3.0 / runs) * 100.0
+        return (
+            f"{upper_bound:.1f}% upper bound at 95% confidence "
+            f"(rule of three: 3/{runs} runs with 0 failures)"
+        )
+    return (
+        f"not applicable with {failed}/{runs} observed failures "
+        "(rule of three assumes zero failures)"
+    )
 
 
 def _reproduce_command(summary: dict[str, Any]) -> str:
@@ -297,11 +350,19 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     )
 
     fix_type, _fix_type_source = _fix_type_for(primary)
-    confidence_note = _confidence_note(summary, primary, verification)
+    _confidence_level, confidence_note = _confidence_assessment(
+        summary,
+        primary,
+        verification,
+        fix_type,
+        initial_runs,
+    )
+    rule_of_three_text = _rule_of_three_text(verification)
 
     diagnosis = ""
     patch = ""
     changed_files: list[str] = []
+    assertion_modified = False
     if primary is not None:
         if isinstance(primary.get("diagnosis"), str):
             diagnosis = primary["diagnosis"].strip()
@@ -312,6 +373,11 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             changed_files = [
                 _relative_path(str(item), project_root) for item in changed
             ]
+        recorded_assertion_flag = primary.get("assertion_modified")
+        if isinstance(recorded_assertion_flag, bool):
+            assertion_modified = recorded_assertion_flag
+        if patch and not assertion_modified:
+            assertion_modified = patch_modifies_assertion(patch)
 
     lines: list[str] = [
         "# Deflake Fix Report",
@@ -326,6 +392,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         f"- **After failure rate:** {after_text}",
         f"- **Attempts:** {attempts_text}",
         f"- **Confidence:** {confidence_note}",
+        f"- **Rule of three upper bound:** {rule_of_three_text}",
     ]
     if changed_files:
         lines.append(
@@ -339,6 +406,15 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 "",
                 "> **Needs human review:** This fix changes test code. Confirm it "
                 "addresses the root cause and does not weaken or skip the test.",
+            ]
+        )
+    if assertion_modified:
+        lines.extend(
+            [
+                "",
+                "> **Assertion modified:** This patch changes an assert line or "
+                "loosens a numeric threshold. Confirm the fix does not weaken the "
+                "test.",
             ]
         )
 

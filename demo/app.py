@@ -1,6 +1,10 @@
-"""Small application with an intentionally unsafe counter."""
+"""Small application with an intentionally unsafe counter and a slow cache miss."""
 
+import random
 import time
+
+CACHE_MISS_RATE = 0.2
+CACHE_MISS_DELAY_SECONDS = 0.05
 
 
 class Counter:
@@ -13,6 +17,14 @@ class Counter:
         current = self.value
         time.sleep(0.001)
         self.value = current + 1
+
+
+def get_cached_value(key: str) -> str:
+    """Return a value, taking a blocking slow path on simulated cache misses."""
+    if random.random() < CACHE_MISS_RATE:
+        time.sleep(CACHE_MISS_DELAY_SECONDS)
+        return f"{key}:recomputed"
+    return f"{key}:cached"
 
 
 def main() -> None:

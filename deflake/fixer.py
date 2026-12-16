@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_result
-from deflake.patch import PatchError, apply_patch
+from deflake.patch import PatchError, apply_patch, patch_modifies_assertion
 from deflake.report import write_fix_report
 from deflake.runner import (
     IGNORED_DIRS,
@@ -32,10 +32,12 @@ TEST_CHANGE = "test change"
 SYSTEM_PROMPT = """\
 You are an expert software engineer diagnosing and fixing flaky tests.
 Return ONLY a JSON object with exactly these keys:
-  "diagnosis": a concise explanation of the root cause,
+  "diagnosis": a concise explanation of the root cause only,
   "fix_type": either "app fix" or "test change",
   "confidence": a one-line confidence note about the fix,
   "patch": a unified diff that fixes the cause.
+Keep diff hunks, file diffs, and patch-application mechanics out of the
+"diagnosis" field; put all changes in "patch".
 The unified diff must apply cleanly to the current project root using standard
 unified diff paths (--- a/path/to/file and +++ b/path/to/file). You may modify
 existing files and add new files, but do not rename or delete files and never
@@ -495,6 +497,10 @@ def _verification_record(summary: dict[str, object]) -> dict[str, object]:
         "failed": summary.get("failed"),
         "failure_rate": summary.get("failure_rate"),
         "failure_percentage": summary.get("failure_percentage"),
+        "workers": summary.get("workers"),
+        "wall_seconds": summary.get("wall_seconds"),
+        "sum_run_seconds": summary.get("sum_run_seconds"),
+        "speedup": summary.get("speedup"),
         "image": summary.get("image"),
         "output_dir": summary.get("output_dir"),
         "summary_file": summary.get("summary_file"),
@@ -665,6 +671,7 @@ def fix_test(
             "model_fix_type": None,
             "fix_type_source": None,
             "confidence": None,
+            "assertion_modified": False,
             "patch": None,
             "changed_files": [],
             "error": None,
@@ -752,6 +759,7 @@ def fix_test(
                 backup_dir=attempt_dir / "backup",
             )
             attempt_record["changed_files"] = changed_files
+            attempt_record["assertion_modified"] = patch_modifies_assertion(patch_text)
 
             final_fix_type = model_fix_type
             fix_type_source = "model" if model_fix_type is not None else None
