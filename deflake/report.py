@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -7,7 +9,7 @@ from typing import Any
 def _format_failure_rate(
     rate: Any,
     percentage: Any = None,
-    passed: Any = None,
+    failed: Any = None,
     runs: Any = None,
 ) -> str:
     if not isinstance(rate, (int, float)):
@@ -15,9 +17,162 @@ def _format_failure_rate(
     if not isinstance(percentage, (int, float)):
         percentage = rate * 100
     text = f"{percentage:.1f}%"
-    if isinstance(passed, int) and isinstance(runs, int):
-        text += f" ({passed}/{runs})"
+    if isinstance(failed, int) and isinstance(runs, int):
+        text += f" ({failed}/{runs} failed)"
     return text
+
+
+def _relative_path(value: Any, project_root: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    path = Path(value)
+    if not path.is_absolute():
+        return path.as_posix()
+    if isinstance(project_root, str) and project_root.strip():
+        root = Path(project_root).resolve()
+        try:
+            return path.resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            try:
+                return Path(os.path.relpath(path.resolve(), root)).as_posix()
+            except ValueError:
+                pass
+    return path.name
+
+
+def _relative_target(target: str, project_root: Any) -> str:
+    if "::" in target:
+        file_part, node_part = target.split("::", 1)
+        return f"{_relative_path(file_part, project_root)}::{node_part}"
+    return _relative_path(target, project_root)
+
+
+def _is_test_path(value: str) -> bool:
+    parts = [part.lower() for part in Path(value).parts]
+    name = parts[-1] if parts else ""
+    directories = set(parts[:-1])
+    if directories & {"test", "tests", "testing", "__tests__"}:
+        return True
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+    )
+
+
+def _fix_type_for(attempt: dict[str, Any] | None) -> tuple[str, str | None]:
+    if attempt is None:
+        return "unknown", None
+    raw = attempt.get("fix_type")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip(), attempt.get("fix_type_source") if isinstance(attempt.get("fix_type_source"), str) else None
+    changed = attempt.get("changed_files")
+    if isinstance(changed, list) and changed:
+        changed_paths = [str(item) for item in changed]
+        if all(_is_test_path(path) for path in changed_paths):
+            return "test change", "patch_inspection"
+        return "app fix", "inferred"
+    return "unknown", None
+
+
+def _format_duration(value: Any) -> str:
+    if isinstance(value, (int, float)):
+        return f"{float(value):.2f}s"
+    return "-"
+
+
+def _format_tokens(attempt: dict[str, Any]) -> str:
+    prompt = attempt.get("prompt_tokens")
+    completion = attempt.get("completion_tokens")
+    total = attempt.get("total_tokens")
+    if isinstance(prompt, int) and isinstance(completion, int) and isinstance(total, int):
+        return f"{prompt} / {completion} / {total}"
+    if isinstance(prompt, int) or isinstance(completion, int) or isinstance(total, int):
+        return f"{prompt if isinstance(prompt, int) else '-'} / {completion if isinstance(completion, int) else '-'} / {total if isinstance(total, int) else '-'}"
+    return "-"
+
+
+def _format_model(attempt: dict[str, Any]) -> str:
+    model = attempt.get("model")
+    served = attempt.get("served_model")
+    if isinstance(model, str) and model:
+        if isinstance(served, str) and served and served != model:
+            return f"{model} (served: {served})"
+        return model
+    if isinstance(served, str) and served:
+        return served
+    return "-"
+
+
+def _attempt_error_text(attempt: dict[str, Any]) -> str:
+    error = attempt.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()
+    verification = attempt.get("verification")
+    if isinstance(verification, dict):
+        failed = verification.get("failed")
+        if isinstance(failed, int) and failed > 0:
+            excerpt = verification.get("failure_excerpt")
+            if isinstance(excerpt, str) and excerpt.strip():
+                return excerpt.strip()
+            runs = verification.get("runs")
+            return f"Verification failed: {failed}/{runs} runs failed"
+    return "-"
+
+
+def _confidence_note(
+    summary: dict[str, Any],
+    primary: dict[str, Any] | None,
+    verification: dict[str, Any] | None,
+) -> str:
+    attempts = summary.get("attempts")
+    attempts_used = len(attempts) if isinstance(attempts, list) else 0
+    if summary.get("already_passing"):
+        base = "High confidence: the test passed all initial runs, so no patch was required."
+    elif summary.get("success") or summary.get("fixed"):
+        if isinstance(verification, dict):
+            base = (
+                f"High confidence: verification passed {verification.get('runs')} run(s) "
+                "with 0 failed runs."
+            )
+        else:
+            base = "High confidence: Deflake reported the fix as successful."
+    elif isinstance(verification, dict):
+        rate_text = _format_failure_rate(
+            verification.get("failure_rate"),
+            verification.get("failure_percentage"),
+            verification.get("failed"),
+            verification.get("runs"),
+        )
+        base = (
+            f"Low confidence: the failure rate remained {rate_text} after "
+            f"{attempts_used} attempt(s)."
+        )
+    else:
+        base = "Low confidence: no verification run completed."
+
+    if primary is not None and isinstance(primary.get("confidence"), str):
+        model_note = " ".join(primary["confidence"].split())
+        if model_note:
+            if len(model_note) > 220:
+                model_note = model_note[:217].rstrip() + "..."
+            base = f"{base} Model note: {model_note}"
+    return " ".join(base.split())
+
+
+def _reproduce_command(summary: dict[str, Any]) -> str:
+    project_root = summary.get("project_root")
+    target = str(summary.get("target") or "")
+    path_value = summary.get("path")
+    test_value = summary.get("test")
+    if not isinstance(path_value, str) or not path_value:
+        path_value = target.split("::", 1)[0] if target else ""
+    if not isinstance(test_value, str) or not test_value:
+        test_value = target.split("::", 1)[1] if "::" in target else target
+    path_display = _relative_path(path_value, project_root)
+    initial_runs = summary.get("initial_runs")
+    runs = initial_runs if isinstance(initial_runs, int) and initial_runs > 0 else 50
+    return f"deflake run {shlex.quote(path_display)} {shlex.quote(test_value)} --runs {runs}"
 
 
 def _inline_code(value: str) -> str:
@@ -75,8 +230,8 @@ def _primary_attempt(summary: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def render_fix_report(summary: dict[str, Any]) -> str:
-    target = str(summary.get("target") or "")
-    project_root = str(summary.get("project_root") or "")
+    project_root = summary.get("project_root")
+    target = _relative_target(str(summary.get("target") or ""), project_root)
     attempts = summary.get("attempts")
     attempts_list = attempts if isinstance(attempts, list) else []
     primary = _primary_attempt(summary)
@@ -91,29 +246,43 @@ def render_fix_report(summary: dict[str, Any]) -> str:
 
     initial_rate = summary.get("initial_failure_rate")
     initial_percentage = summary.get("initial_failure_percentage")
-    initial_passed = summary.get("initial_passed")
     initial_runs = summary.get("initial_runs")
+    initial_failed = summary.get("initial_failed")
+    if (
+        not isinstance(initial_failed, int)
+        and isinstance(summary.get("initial_passed"), int)
+        and isinstance(initial_runs, int)
+    ):
+        initial_failed = initial_runs - summary["initial_passed"]
     if initial_percentage is None and isinstance(initial_rate, (int, float)):
         initial_percentage = initial_rate * 100
     before_text = _format_failure_rate(
         initial_rate,
         initial_percentage,
-        initial_passed,
+        initial_failed,
         initial_runs,
     )
 
     if summary.get("already_passing"):
+        after_failed = initial_failed if isinstance(initial_failed, int) else None
         after_text = _format_failure_rate(
             0.0,
             0.0,
-            initial_passed if isinstance(initial_passed, int) else None,
+            after_failed if after_failed is not None else 0,
             initial_runs if isinstance(initial_runs, int) else None,
         )
     elif isinstance(verification, dict):
+        verification_failed = verification.get("failed")
+        if (
+            not isinstance(verification_failed, int)
+            and isinstance(verification.get("passed"), int)
+            and isinstance(verification.get("runs"), int)
+        ):
+            verification_failed = verification["runs"] - verification["passed"]
         after_text = _format_failure_rate(
             verification.get("failure_rate"),
             verification.get("failure_percentage"),
-            verification.get("passed"),
+            verification_failed,
             verification.get("runs"),
         )
     else:
@@ -127,6 +296,9 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         else str(attempts_used)
     )
 
+    fix_type, _fix_type_source = _fix_type_for(primary)
+    confidence_note = _confidence_note(summary, primary, verification)
+
     diagnosis = ""
     patch = ""
     changed_files: list[str] = []
@@ -137,7 +309,9 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             patch = primary["patch"].strip()
         changed = primary.get("changed_files")
         if isinstance(changed, list):
-            changed_files = [str(item) for item in changed]
+            changed_files = [
+                _relative_path(str(item), project_root) for item in changed
+            ]
 
     lines: list[str] = [
         "# Deflake Fix Report",
@@ -145,17 +319,29 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         "## Summary",
         "",
         f"- **Target:** {_inline_code(target)}",
-        f"- **Project root:** {_inline_code(project_root)}",
+        "- **Project root:** `.`",
         f"- **Status:** {status}",
+        f"- **Fix type:** {fix_type}",
         f"- **Before failure rate:** {before_text}",
         f"- **After failure rate:** {after_text}",
         f"- **Attempts:** {attempts_text}",
+        f"- **Confidence:** {confidence_note}",
     ]
     if changed_files:
         lines.append(
             "- **Changed files:** "
             + ", ".join(_inline_code(path) for path in changed_files)
         )
+
+    if fix_type.lower() == "test change":
+        lines.extend(
+            [
+                "",
+                "> **Needs human review:** This fix changes test code. Confirm it "
+                "addresses the root cause and does not weaken or skip the test.",
+            ]
+        )
+
     lines.extend(["", "## Diagnosis", ""])
     if diagnosis:
         lines.append(diagnosis)
@@ -166,6 +352,14 @@ def render_fix_report(summary: dict[str, Any]) -> str:
 
     if primary is not None and primary.get("error") and diagnosis:
         lines.extend(["", f"Patch/application error: {primary['error']}"])
+
+    failure_excerpt = summary.get("failure_excerpt")
+    lines.extend(["", "## Initial failure excerpt", ""])
+    if isinstance(failure_excerpt, str) and failure_excerpt.strip():
+        fence = "````" if "```" in failure_excerpt else "```"
+        lines.extend([f"{fence}text", failure_excerpt.strip(), fence])
+    else:
+        lines.append("No assertion error excerpt was available.")
 
     lines.extend(["", "## Diff", ""])
     if patch:
@@ -178,8 +372,8 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     if attempts_list:
         lines.extend(
             [
-                "| Attempt | Result | Failure rate | Diagnosis / error |",
-                "| --- | --- | --- | --- |",
+                "| Attempt | Result | Failure rate | Fix type | Model | LLM latency | Tokens (prompt/completion/total) | Total elapsed | Error | Diagnosis |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for index, attempt in enumerate(attempts_list, start=1):
@@ -189,6 +383,12 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             attempt_verification = attempt.get("verification")
             if isinstance(attempt_verification, dict):
                 failed = attempt_verification.get("failed")
+                if (
+                    not isinstance(failed, int)
+                    and isinstance(attempt_verification.get("passed"), int)
+                    and isinstance(attempt_verification.get("runs"), int)
+                ):
+                    failed = attempt_verification["runs"] - attempt_verification["passed"]
                 if failed == 0:
                     result = "Fixed"
                 else:
@@ -196,7 +396,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 rate_text = _format_failure_rate(
                     attempt_verification.get("failure_rate"),
                     attempt_verification.get("failure_percentage"),
-                    attempt_verification.get("passed"),
+                    failed,
                     attempt_verification.get("runs"),
                 )
             elif attempt.get("error"):
@@ -206,28 +406,52 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 result = "Not verified"
                 rate_text = "not verified"
 
-            notes_parts = []
-            if isinstance(attempt.get("diagnosis"), str) and attempt["diagnosis"].strip():
-                notes_parts.append(attempt["diagnosis"].strip())
-            if isinstance(attempt.get("error"), str) and attempt["error"].strip():
-                notes_parts.append(f"Error: {attempt['error'].strip()}")
-            notes = _table_cell("; ".join(notes_parts) or "-")
-            lines.append(
-                f"| {attempt_number} | {result} | {rate_text} | {notes} |"
+            attempt_fix_type, _ = _fix_type_for(attempt)
+            diagnosis_cell = _table_cell(
+                attempt["diagnosis"] if isinstance(attempt.get("diagnosis"), str) else "-",
+                limit=180,
             )
+            error_cell = _table_cell(_attempt_error_text(attempt), limit=400)
+            cells = [
+                str(attempt_number),
+                result,
+                rate_text,
+                _table_cell(attempt_fix_type, limit=60),
+                _table_cell(_format_model(attempt), limit=100),
+                _format_duration(attempt.get("llm_latency_seconds")),
+                _format_tokens(attempt),
+                _format_duration(attempt.get("total_elapsed_seconds")),
+                error_cell,
+                diagnosis_cell,
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
     else:
         lines.append("No fix attempts were needed.")
 
+    lines.extend(
+        [
+            "",
+            "## Reproduce",
+            "",
+            "Reproduce the original failure with:",
+            "",
+            "```bash",
+            _reproduce_command(summary),
+            "```",
+        ]
+    )
+
     lines.extend(["", "## Artifacts", ""])
-    output_dir = summary.get("output_dir")
-    summary_file = summary.get("summary_file")
-    report_file = summary.get("report_file")
-    if output_dir:
-        lines.append(f"- **Output directory:** {_inline_code(str(output_dir))}")
-    if summary_file:
-        lines.append(f"- **Summary:** {_inline_code(str(summary_file))}")
-    if report_file:
-        lines.append(f"- **Report:** {_inline_code(str(report_file))}")
+    for label, key in (
+        ("Output directory", "output_dir"),
+        ("Summary", "summary_file"),
+        ("Report", "report_file"),
+    ):
+        value = summary.get(key)
+        if isinstance(value, str) and value:
+            lines.append(
+                f"- **{label}:** {_inline_code(_relative_path(value, project_root))}"
+            )
 
     return "\n".join(lines).rstrip() + "\n"
 

@@ -11,6 +11,7 @@ from deflake.llm import (
     LLMError,
     generate_patch,
     load_llm_config,
+    parse_patch_result,
 )
 
 
@@ -57,11 +58,23 @@ def test_load_llm_config_requires_fireworks_api_key(tmp_path, monkeypatch) -> No
 
 def test_generate_patch_calls_fireworks_chat_completions(tmp_path) -> None:
     seen: dict[str, object] = {}
-    response_content = json.dumps({"diagnosis": "root cause", "patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b"})
+    response_content = json.dumps(
+        {
+            "diagnosis": "root cause",
+            "fix_type": "app fix",
+            "confidence": "high",
+            "patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b",
+        }
+    )
     response_payload = json.dumps(
         {
             "model": "glm-5p3",
             "choices": [{"message": {"role": "assistant", "content": response_content}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "total_tokens": 30,
+            },
         }
     ).encode("utf-8")
 
@@ -98,6 +111,12 @@ def test_generate_patch_calls_fireworks_chat_completions(tmp_path) -> None:
         thread.join(timeout=5)
 
     assert result == response_content
+    assert result.model == "auto"
+    assert result.served_model == "glm-5p3"
+    assert result.prompt_tokens == 10
+    assert result.completion_tokens == 20
+    assert result.total_tokens == 30
+    assert result.llm_latency_seconds >= 0
     assert seen["path"] == "/inference/v1/chat/completions"
     assert seen["authorization"] == "Bearer fw_test_key"
     payload = seen["payload"]
@@ -106,3 +125,20 @@ def test_generate_patch_calls_fireworks_chat_completions(tmp_path) -> None:
         {"role": "system", "content": "system prompt"},
         {"role": "user", "content": "user prompt"},
     ]
+
+
+def test_parse_patch_result_reads_fix_type_and_confidence() -> None:
+    parsed = parse_patch_result(
+        json.dumps(
+            {
+                "diagnosis": "root cause",
+                "fix_type": "test change",
+                "confidence": "medium",
+                "patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b",
+            }
+        )
+    )
+    assert parsed.diagnosis == "root cause"
+    assert parsed.fix_type == "test change"
+    assert parsed.confidence == "medium"
+    assert parsed.patch.startswith("--- a/x.py")

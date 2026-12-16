@@ -146,10 +146,16 @@ verification log is saved under `.deflake/fixes/<fix-id>/`.
 Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 `report_file` in the JSON summary). The report contains:
 
-- The diagnosis from the successful or final patch attempt
+- The diagnosis and fix type (`app fix` or `test change`) from the successful
+  or final patch attempt, with a **Needs human review** warning for test changes
 - The unified diff that was applied
-- Before and after failure rates with pass/run counts
-- An attempt-by-attempt history and artifact paths
+- Before and after failure rates with failed/run counts (for example,
+  `16.0% (8/50 failed)`)
+- An excerpt of the initial failing assertion
+- Per-attempt results, actual errors, model name, LLM latency, token counts,
+  and total elapsed time
+- A one-line confidence note and a command to reproduce the original failure
+- Attempt history and artifact paths, all relative to the project root
 
 Example:
 

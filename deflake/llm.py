@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -26,6 +27,45 @@ class LLMConfig:
     model: str
     timeout: float
     config_path: str | None = None
+
+
+class LLMResponse(str):
+    """LLM response text with metadata captured from the API call."""
+
+    model: str
+    served_model: str | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    llm_latency_seconds: float
+
+    def __new__(
+        cls,
+        content: str,
+        *,
+        model: str,
+        served_model: str | None,
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        total_tokens: int | None,
+        llm_latency_seconds: float,
+    ) -> "LLMResponse":
+        instance = super().__new__(cls, content)
+        instance.model = model
+        instance.served_model = served_model
+        instance.prompt_tokens = prompt_tokens
+        instance.completion_tokens = completion_tokens
+        instance.total_tokens = total_tokens
+        instance.llm_latency_seconds = llm_latency_seconds
+        return instance
+
+
+@dataclass(frozen=True)
+class ParsedPatch:
+    diagnosis: str
+    patch: str
+    fix_type: str | None = None
+    confidence: str | None = None
 
 
 def load_llm_config(
@@ -95,11 +135,15 @@ def _http_post_json(url: str, headers: dict[str, str], payload: dict[str, object
     return parsed
 
 
+def _int_or_none(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _call_fireworks(
     config: LLMConfig,
     system_prompt: str,
     user_prompt: str,
-) -> str:
+) -> LLMResponse:
     """Call Fireworks' OpenAI-compatible chat completions API (Nexus Auto)."""
     headers = {"Authorization": f"Bearer {config.api_key}"}
     payload = {
@@ -110,12 +154,14 @@ def _call_fireworks(
         ],
         "temperature": 0,
     }
+    started = time.monotonic()
     response = _http_post_json(
         f"{config.base_url}/chat/completions",
         headers,
         payload,
         config.timeout,
     )
+    latency_seconds = round(time.monotonic() - started, 4)
     try:
         choices = response["choices"]
         if not isinstance(choices, list) or not choices:
@@ -133,19 +179,37 @@ def _call_fireworks(
         content = "".join(parts)
     if not isinstance(content, str):
         raise LLMError("Fireworks response did not contain text content")
-    return content
+
+    usage = response.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    prompt_tokens = _int_or_none(usage.get("prompt_tokens"))
+    completion_tokens = _int_or_none(usage.get("completion_tokens"))
+    total_tokens = _int_or_none(usage.get("total_tokens"))
+    if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
+        total_tokens = prompt_tokens + completion_tokens
+    served_model = response.get("model") if isinstance(response.get("model"), str) else None
+
+    return LLMResponse(
+        content,
+        model=config.model,
+        served_model=served_model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        llm_latency_seconds=latency_seconds,
+    )
 
 
 def generate_patch(
     system_prompt: str,
     user_prompt: str,
     config: LLMConfig,
-) -> str:
+) -> LLMResponse:
     return _call_fireworks(config, system_prompt, user_prompt)
 
 
-def parse_patch_response(text: str) -> tuple[str, str]:
-    """Extract (diagnosis, patch) from the LLM's JSON response."""
+def parse_patch_result(text: str) -> ParsedPatch:
+    """Extract diagnosis, patch, fix type, and confidence from the LLM JSON."""
     cleaned = text.strip()
     fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, re.DOTALL | re.IGNORECASE)
     if fence:
@@ -180,10 +244,29 @@ def parse_patch_response(text: str) -> tuple[str, str]:
     patch = data.get("patch") or data.get("diff") or ""
     if not isinstance(diagnosis, str) or not isinstance(patch, str):
         raise LLMError("LLM response 'diagnosis' and 'patch' must be strings")
+
+    raw_fix_type = data.get("fix_type", data.get("fixType"))
+    if raw_fix_type is not None and not isinstance(raw_fix_type, str):
+        raise LLMError("LLM response 'fix_type' must be a string")
+    raw_confidence = data.get("confidence", data.get("confidence_note"))
+    if raw_confidence is not None and not isinstance(raw_confidence, str):
+        raise LLMError("LLM response 'confidence' must be a string")
+
     patch_lines = patch.strip().splitlines()
     if patch_lines and patch_lines[0].strip().startswith("```"):
         patch_lines = patch_lines[1:]
     if patch_lines and patch_lines[-1].strip() == "```":
         patch_lines = patch_lines[:-1]
     patch = "\n".join(patch_lines).strip()
-    return diagnosis.strip(), patch
+    return ParsedPatch(
+        diagnosis=diagnosis.strip(),
+        patch=patch,
+        fix_type=raw_fix_type.strip() if isinstance(raw_fix_type, str) and raw_fix_type.strip() else None,
+        confidence=raw_confidence.strip() if isinstance(raw_confidence, str) and raw_confidence.strip() else None,
+    )
+
+
+def parse_patch_response(text: str) -> tuple[str, str]:
+    """Backward-compatible helper returning (diagnosis, patch)."""
+    result = parse_patch_result(text)
+    return result.diagnosis, result.patch

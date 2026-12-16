@@ -5,12 +5,13 @@ import hashlib
 import json
 import re
 import sys
+import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_response
+from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_result
 from deflake.patch import PatchError, apply_patch
 from deflake.report import write_fix_report
 from deflake.runner import (
@@ -25,20 +26,29 @@ MAX_SOURCE_FILES = 30
 MAX_SOURCE_FILE_CHARS = 30_000
 MAX_SOURCE_CHARS = 120_000
 MAX_PREVIOUS_PATCH_CHARS = 8_000
+APP_FIX = "app fix"
+TEST_CHANGE = "test change"
 
 SYSTEM_PROMPT = """\
 You are an expert software engineer diagnosing and fixing flaky tests.
 Return ONLY a JSON object with exactly these keys:
-  "diagnosis": a concise explanation of the root cause, and
+  "diagnosis": a concise explanation of the root cause,
+  "fix_type": either "app fix" or "test change",
+  "confidence": a one-line confidence note about the fix,
   "patch": a unified diff that fixes the cause.
 The unified diff must apply cleanly to the current project root using standard
 unified diff paths (--- a/path/to/file and +++ b/path/to/file). You may modify
 existing files and add new files, but do not rename or delete files and never
 modify files outside the project root. If the flaky behavior is caused by the
-test itself (for example a timing assumption or test-side race), fix the test.
-Otherwise fix the application code. Do not skip, xfail, delete, or otherwise
-hide the test without fixing the root cause. Return an empty patch only if no
-code change is needed.
+test itself (for example a timing assumption or test-side race), fix the test
+and set "fix_type" to "test change". Otherwise fix the application code and
+set "fix_type" to "app fix". Do not skip, xfail, delete, or otherwise hide the
+test without fixing the root cause. Return an empty patch only if no code
+change is needed.
+
+Guardrails:
+- Prefer fixing the application code. Only change a test when the test itself is wrong, and explain why.
+- You must not weaken assertions, shrink inputs or randomness to fit a threshold, add retries or sleeps to hide failures, or skip or delete tests.
 """
 
 
@@ -46,6 +56,84 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n... [truncated {len(text) - limit} characters] ...\n"
+
+
+def normalize_fix_type(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = re.sub(r"[_\-\s]+", " ", value.strip().lower())
+    if normalized in {
+        "test change",
+        "test changes",
+        "test fix",
+        "test edits",
+        "test edit",
+        "test only",
+        "test only change",
+    }:
+        return TEST_CHANGE
+    if normalized in {
+        "app fix",
+        "application fix",
+        "code fix",
+        "source fix",
+        "app",
+        "fix",
+    }:
+        return APP_FIX
+    if "test" in normalized:
+        return TEST_CHANGE
+    if "app" in normalized or "source" in normalized or "code" in normalized:
+        return APP_FIX
+    return value.strip()
+
+
+def is_test_file(relative_path: str) -> bool:
+    path = Path(relative_path)
+    parts = [part.lower() for part in path.parts]
+    name = parts[-1] if parts else ""
+    directories = set(parts[:-1])
+    if directories & {"test", "tests", "testing", "__tests__"}:
+        return True
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+    )
+
+
+def extract_assertion_excerpt(logs: list[tuple[str, str]]) -> str | None:
+    for _, content in logs:
+        lines = content.splitlines()
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if not (
+                stripped.startswith("E ")
+                or stripped.startswith("E\t")
+                or "AssertionError" in stripped
+            ):
+                continue
+            block: list[str] = []
+            cursor = index
+            while cursor < len(lines) and len(block) < 5:
+                candidate = lines[cursor].strip()
+                if not candidate:
+                    break
+                if (
+                    candidate.startswith("E ")
+                    or candidate.startswith("E\t")
+                    or "AssertionError" in candidate
+                ):
+                    block.append(candidate)
+                    cursor += 1
+                    continue
+                break
+            if block:
+                return _truncate("\n".join(block), 800)
+        for line in lines:
+            if "assert " in line:
+                return _truncate(line.strip(), 800)
+    return None
 
 
 def _match_inside_root(candidate: Path, project_root: Path) -> Path | None:
@@ -458,6 +546,8 @@ def fix_test(
         "failure_percentage": None,
         "initial_failure_rate": None,
         "initial_failure_percentage": None,
+        "failure_excerpt": None,
+        "fix_type": None,
         "logs_source": str(logs_path) if logs_path is not None else "initial_run",
         "output_dir": str(fix_dir),
         "summary_file": str(summary_path),
@@ -479,6 +569,7 @@ def fix_test(
         current_logs = load_logs_from_path(logs_path)
         if not current_logs:
             raise DeflakeError(f"no failing logs found in {logs_path}")
+        summary["failure_excerpt"] = extract_assertion_excerpt(current_logs)
         stats = load_initial_stats_from_logs_path(logs_path)
         if stats:
             summary["initial_failure_rate"] = stats.get("failure_rate")
@@ -551,6 +642,7 @@ def fix_test(
         current_logs = load_failing_logs_from_summary(initial_summary)
         if not current_logs:
             raise DeflakeError("initial runs failed but no failing logs were found")
+        summary["failure_excerpt"] = extract_assertion_excerpt(current_logs)
         if not quiet:
             print(
                 f"Initial failure rate: {initial_summary['failure_percentage']}% "
@@ -559,6 +651,7 @@ def fix_test(
             )
 
     for attempt_number in range(1, max_attempts + 1):
+        attempt_started = time.monotonic()
         attempt_dir = fix_dir / f"attempt-{attempt_number:02d}"
         try:
             attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -568,6 +661,10 @@ def fix_test(
         attempt_record: dict[str, object] = {
             "attempt": attempt_number,
             "diagnosis": None,
+            "fix_type": None,
+            "model_fix_type": None,
+            "fix_type_source": None,
+            "confidence": None,
             "patch": None,
             "changed_files": [],
             "error": None,
@@ -575,6 +672,13 @@ def fix_test(
             "prompt_file": None,
             "response_file": None,
             "patch_file": None,
+            "model": None,
+            "served_model": None,
+            "llm_latency_seconds": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "total_elapsed_seconds": None,
         }
 
         sources = collect_source_files(
@@ -603,15 +707,37 @@ def fix_test(
                 flush=True,
             )
 
+        llm_started = time.monotonic()
         raw_response = generate_patch(SYSTEM_PROMPT, prompt, llm_config)
+        fallback_llm_latency = round(time.monotonic() - llm_started, 4)
         response_file = attempt_dir / "response.txt"
-        response_file.write_text(raw_response, encoding="utf-8")
+        response_file.write_text(str(raw_response), encoding="utf-8")
         attempt_record["response_file"] = str(response_file)
+        attempt_record["model"] = getattr(raw_response, "model", None) or llm_config.model
+        attempt_record["served_model"] = getattr(raw_response, "served_model", None)
+        llm_latency = getattr(raw_response, "llm_latency_seconds", None)
+        if not isinstance(llm_latency, (int, float)):
+            llm_latency = fallback_llm_latency
+        attempt_record["llm_latency_seconds"] = round(float(llm_latency), 4)
+        for token_field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            token_value = getattr(raw_response, token_field, None)
+            if isinstance(token_value, int) and not isinstance(token_value, bool):
+                attempt_record[token_field] = token_value
 
         try:
-            diagnosis, patch_text = parse_patch_response(raw_response)
+            parsed = parse_patch_result(raw_response)
+            diagnosis = parsed.diagnosis
+            patch_text = parsed.patch
             attempt_record["diagnosis"] = diagnosis
             attempt_record["patch"] = patch_text or None
+            attempt_record["confidence"] = parsed.confidence
+            attempt_record["model_fix_type"] = parsed.fix_type
+
+            model_fix_type = normalize_fix_type(parsed.fix_type)
+            attempt_record["fix_type"] = model_fix_type
+            attempt_record["fix_type_source"] = (
+                "model" if model_fix_type is not None else None
+            )
 
             if not patch_text:
                 raise PatchError("LLM returned an empty patch")
@@ -626,9 +752,26 @@ def fix_test(
                 backup_dir=attempt_dir / "backup",
             )
             attempt_record["changed_files"] = changed_files
+
+            final_fix_type = model_fix_type
+            fix_type_source = "model" if model_fix_type is not None else None
+            if changed_files and all(is_test_file(path) for path in changed_files):
+                if model_fix_type != TEST_CHANGE:
+                    fix_type_source = "patch_inspection"
+                final_fix_type = TEST_CHANGE
+            elif final_fix_type is None and changed_files:
+                final_fix_type = APP_FIX
+                fix_type_source = "inferred"
+            attempt_record["fix_type"] = final_fix_type
+            attempt_record["fix_type_source"] = fix_type_source
         except (LLMError, PatchError) as exc:
             error_message = str(exc)
             attempt_record["error"] = error_message
+            attempt_record["total_elapsed_seconds"] = round(
+                time.monotonic() - attempt_started, 4
+            )
+            if isinstance(attempt_record.get("fix_type"), str):
+                summary["fix_type"] = attempt_record["fix_type"]
             attempts.append(attempt_record)
             summary["failure_rate"] = last_failure_rate
             summary["failure_percentage"] = (
@@ -674,8 +817,10 @@ def fix_test(
             quiet=quiet,
             progress=verification_progress,
         )
-        attempt_record["verification"] = _verification_record(verification)
-        attempts.append(attempt_record)
+        verification_record = _verification_record(verification)
+        attempt_record["verification"] = verification_record
+        if isinstance(attempt_record.get("fix_type"), str):
+            summary["fix_type"] = attempt_record["fix_type"]
 
         verification_rate = verification["failure_rate"]
         if isinstance(verification_rate, (int, float)):
@@ -684,6 +829,10 @@ def fix_test(
             summary["failure_percentage"] = verification["failure_percentage"]
 
         if verification["failed"] == 0:
+            attempt_record["total_elapsed_seconds"] = round(
+                time.monotonic() - attempt_started, 4
+            )
+            attempts.append(attempt_record)
             summary["success"] = True
             summary["fixed"] = True
             summary["failure_rate"] = 0.0
@@ -703,6 +852,11 @@ def fix_test(
             raise DeflakeError(
                 f"verification on attempt {attempt_number} had failures but no failing logs"
             )
+        verification_record["failure_excerpt"] = extract_assertion_excerpt(current_logs)
+        attempt_record["total_elapsed_seconds"] = round(
+            time.monotonic() - attempt_started, 4
+        )
+        attempts.append(attempt_record)
         persist_summary()
         if not quiet:
             print(

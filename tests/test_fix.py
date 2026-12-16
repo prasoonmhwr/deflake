@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from deflake.cli import main
-from deflake.llm import parse_patch_response
+from deflake.llm import LLMResponse, parse_patch_response
 from deflake.patch import PatchError, apply_patch
 
 
@@ -34,7 +34,7 @@ def install_fake_docker(bin_dir: Path, monkeypatch, flaky_file: Path) -> None:
         "        print('1 passed')\n"
         "        sys.exit(0)\n"
         "    print('FAILED test_demo.py::test_flaky')\n"
-        "    print('assert BROKEN')\n"
+        "    print('E       assert BROKEN')\n"
         "    sys.exit(1)\n"
         "sys.exit(0)\n",
         encoding="utf-8",
@@ -72,7 +72,23 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
 
     def fake_generate(system_prompt, user_prompt, config):
         calls.append(user_prompt)
-        return json.dumps({"diagnosis": "The flag is still broken.", "patch": patch})
+        payload = json.dumps(
+            {
+                "diagnosis": "The flag is still broken.",
+                "fix_type": "app fix",
+                "confidence": "The lock removes the race.",
+                "patch": patch,
+            }
+        )
+        return LLMResponse(
+            payload,
+            model="auto",
+            served_model="glm-5p3",
+            prompt_tokens=120,
+            completion_tokens=80,
+            total_tokens=200,
+            llm_latency_seconds=1.25,
+        )
 
     monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
     output_dir = tmp_path / "fixes"
@@ -109,6 +125,15 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     attempt = summary["attempts"][0]
     assert attempt["diagnosis"] == "The flag is still broken."
     assert attempt["changed_files"] == ["test_demo.py"]
+    assert attempt["model_fix_type"] == "app fix"
+    assert attempt["fix_type"] == "test change"
+    assert attempt["model"] == "auto"
+    assert attempt["served_model"] == "glm-5p3"
+    assert attempt["llm_latency_seconds"] == 1.25
+    assert attempt["prompt_tokens"] == 120
+    assert attempt["completion_tokens"] == 80
+    assert attempt["total_tokens"] == 200
+    assert isinstance(attempt["total_elapsed_seconds"], float)
     assert attempt["verification"]["runs"] == 4
     assert attempt["verification"]["passed"] == 4
     assert attempt["verification"]["failed"] == 0
@@ -116,6 +141,7 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     assert test_file.read_text(encoding="utf-8") == new
     assert "assert BROKEN" in calls[0]
     assert "## test_demo.py" in calls[0]
+    assert "E       assert BROKEN" in summary["failure_excerpt"]
 
     attempt_dir = Path(summary["output_dir"]) / "attempt-01"
     assert (attempt_dir / "prompt.txt").is_file()
@@ -129,11 +155,23 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     report = report_file.read_text(encoding="utf-8")
     assert "# Deflake Fix Report" in report
     assert "**Status:** Fixed" in report
-    assert "**Before failure rate:** 100.0% (0/3)" in report
-    assert "**After failure rate:** 0.0% (4/4)" in report
+    assert "**Fix type:** test change" in report
+    assert "**Before failure rate:** 100.0% (3/3 failed)" in report
+    assert "**After failure rate:** 0.0% (0/4 failed)" in report
+    assert "**Needs human review:**" in report
     assert "The flag is still broken." in report
     assert "```diff" in report
     assert "FIXED = True" in report
+    assert "## Initial failure excerpt" in report
+    assert "E       assert BROKEN" in report
+    assert "**Confidence:**" in report
+    assert "The lock removes the race." in report
+    assert "| Attempt | Result | Failure rate | Fix type | Model | LLM latency | Tokens (prompt/completion/total) | Total elapsed | Error | Diagnosis |" in report
+    assert "auto (served: glm-5p3)" in report
+    assert "1.25s" in report
+    assert "120 / 80 / 200" in report
+    assert "deflake run test_demo.py test_flaky --runs 3" in report
+    assert str(tmp_path) not in report
 
 
 def test_fix_retries_after_patch_error_and_reports_failure_rate(
@@ -181,6 +219,9 @@ def test_fix_retries_after_patch_error_and_reports_failure_rate(
     assert summary["attempts"][1]["verification"]["failure_rate"] == 0.0
     assert "Previous attempts" in calls[1]
     assert "Patch/application error" in calls[1]
+    report = Path(summary["report_file"]).read_text(encoding="utf-8")
+    assert summary["attempts"][0]["error"] in report
+    assert "LLM response did not contain a unified diff" in report
 
 
 def test_fix_stops_after_max_attempts_with_nonzero_exit(
