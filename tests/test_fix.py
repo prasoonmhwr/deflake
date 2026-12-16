@@ -1,6 +1,7 @@
 import difflib
 import json
 import os
+import subprocess
 from pathlib import Path
 
 from deflake.cli import main
@@ -29,19 +30,30 @@ def install_fake_docker(bin_dir: Path, monkeypatch, flaky_file: Path) -> None:
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "if args and args[0] == 'run':\n"
-        "    contents = Path(os.environ['FAKE_FLAKY_FILE']).read_text()\n"
-        "    if 'FIXED = True' in contents:\n"
-        "        print('1 passed')\n"
-        "        sys.exit(0)\n"
-        "    print('FAILED test_demo.py::test_flaky')\n"
-        "    print('E       assert BROKEN')\n"
-        "    sys.exit(1)\n"
+        "    mount = next((a for a in args if a.startswith('type=bind,source=')), '')\n"
+        "    source = mount.split('source=', 1)[1].split(',', 1)[0] if mount else os.environ['FAKE_FLAKY_FILE']\n"
+        "    relative = os.environ.get('FAKE_FLAKY_RELATIVE', Path(os.environ['FAKE_FLAKY_FILE']).name)\n"
+        "    contents = (Path(source) / relative).read_text()\n"
+        "    target = args[-1] if args[-1] != '-q' else None\n"
+        "    if target is not None:\n"
+        "        if 'FIXED = True' in contents:\n"
+        "            print('1 passed')\n"
+        "            sys.exit(0)\n"
+        "        print('FAILED test_demo.py::test_flaky')\n"
+        "        print('E       assert BROKEN')\n"
+        "        sys.exit(1)\n"
+        "    if 'REGRESSION = True' in contents:\n"
+        "        print('FAILED test_demo.py::test_other')\n"
+        "        sys.exit(1)\n"
+        "    print('2 passed')\n"
+        "    sys.exit(0)\n"
         "sys.exit(0)\n",
         encoding="utf-8",
     )
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("FAKE_FLAKY_FILE", str(flaky_file))
+    monkeypatch.setenv("FAKE_FLAKY_RELATIVE", flaky_file.name)
     monkeypatch.setenv("FIREWORKS_API_KEY", "fw_test_key")
     monkeypatch.delenv("DEFLAKE_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("DEFLAKE_CONFIG", raising=False)
@@ -138,7 +150,12 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     assert attempt["verification"]["passed"] == 4
     assert attempt["verification"]["failed"] == 0
     assert attempt["verification"]["failure_rate"] == 0.0
-    assert test_file.read_text(encoding="utf-8") == new
+    assert attempt["full_suite"]["passed"] is True
+    assert attempt["full_suite"]["regressions"] == []
+    assert attempt["success"] is True
+    assert test_file.read_text(encoding="utf-8") == old
+    isolated_file = Path(summary["output_dir"]) / "isolated-project" / "test_demo.py"
+    assert isolated_file.read_text(encoding="utf-8") == new
     assert "assert BROKEN" in calls[0]
     assert "## test_demo.py" in calls[0]
     assert "E       assert BROKEN" in summary["failure_excerpt"]
@@ -155,10 +172,14 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     report = report_file.read_text(encoding="utf-8")
     assert "# Deflake Fix Report" in report
     assert "**Status:** Fixed" in report
+    assert "**Branch:** `deflake/test_flaky`" in report
     assert "**Fix type:** test change" in report
     assert "**Before failure rate:** 100.0% (3/3 failed)" in report
     assert "**After failure rate:** 0.0% (0/4 failed)" in report
     assert "**Needs human review:**" in report
+    assert "**Full suite:** passed" in report
+    assert "## Full suite" in report
+    assert "**Result:** passed" in report
     assert "The flag is still broken." in report
     assert "```diff" in report
     assert "FIXED = True" in report
@@ -166,7 +187,7 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     assert "E       assert BROKEN" in report
     assert "**Confidence:**" in report
     assert "The lock removes the race." in report
-    assert "| Attempt | Result | Failure rate | Fix type | Model | LLM latency | Tokens (prompt/completion/total) | Total elapsed | Error | Diagnosis |" in report
+    assert "| Attempt | Result | Full suite | Failure rate | Fix type | Model | LLM latency | Tokens (prompt/completion/total) | Total elapsed | Error | Diagnosis |" in report
     assert "auto (served: glm-5p3)" in report
     assert "1.25s" in report
     assert "120 / 80 / 200" in report
@@ -265,6 +286,134 @@ def test_fix_stops_after_max_attempts_with_nonzero_exit(
     assert len(summary["attempts"]) == 2
     assert summary["attempts"][0]["verification"]["failure_rate"] == 1.0
     assert summary["attempts"][1]["error"] == "LLM returned an empty patch"
+
+
+def test_fix_uses_git_worktree_branch_and_retries_regressions(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project, test_file = make_project(tmp_path)
+    install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=project, check=True)
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=project, check=True)
+
+    old = test_file.read_text(encoding="utf-8")
+    new_with_regression = (
+        "FIXED = True\n"
+        "REGRESSION = True\n"
+        "def test_flaky():\n"
+        "    assert FIXED\n"
+    )
+    final_content = (
+        "FIXED = True\n"
+        "def test_flaky():\n"
+        "    assert FIXED\n"
+    )
+    patch_one = make_diff("test_demo.py", old, new_with_regression)
+    patch_two = make_diff("test_demo.py", new_with_regression, final_content)
+    calls: list[str] = []
+
+    def fake_generate(system_prompt, user_prompt, config):
+        calls.append(user_prompt)
+        if len(calls) == 1:
+            return json.dumps(
+                {
+                    "diagnosis": "First attempt fixes target but breaks another test.",
+                    "fix_type": "app fix",
+                    "patch": patch_one,
+                }
+            )
+        return json.dumps(
+            {
+                "diagnosis": "Second attempt removes the regression.",
+                "fix_type": "app fix",
+                "patch": patch_two,
+            }
+        )
+
+    monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
+
+    exit_code = main(
+        [
+            "fix",
+            str(test_file),
+            "test_flaky",
+            "--runs",
+            "2",
+            "--attempts",
+            "2",
+            "--initial-runs",
+            "1",
+            "--quiet",
+            "--output-dir",
+            str(tmp_path / "fixes"),
+        ]
+    )
+
+    assert exit_code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["success"] is True
+    assert summary["branch"] == "deflake/test_flaky"
+    assert summary["isolation"] == "git-worktree"
+    assert len(summary["attempts"]) == 2
+    assert len(calls) == 2
+
+    first, second = summary["attempts"]
+    assert first["verification"]["failed"] == 0
+    assert first["full_suite"]["passed"] is False
+    assert first["full_suite"]["regressions"] == ["test_demo.py::test_other"]
+    assert first["success"] is False
+    assert first["commit"]
+    assert second["verification"]["failed"] == 0
+    assert second["full_suite"]["passed"] is True
+    assert second["full_suite"]["regressions"] == []
+    assert second["success"] is True
+    assert second["commit"]
+    assert "Full test suite: failed." in calls[1]
+    assert "Regressions: test_demo.py::test_other" in calls[1]
+
+    assert test_file.read_text(encoding="utf-8") == old
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert status.stdout == ""
+    branches = subprocess.run(
+        ["git", "branch", "--list", "deflake/test_flaky"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "deflake/test_flaky" in branches.stdout
+    branch_file = subprocess.run(
+        ["git", "show", "deflake/test_flaky:test_demo.py"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert branch_file.stdout == final_content
+    worktrees = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert worktrees.stdout.count("worktree ") == 1
+
+    report = Path(summary["report_file"]).read_text(encoding="utf-8")
+    assert "**Branch:** `deflake/test_flaky`" in report
+    assert "## Full suite" in report
+    assert "Failed: regression" in report
+    assert "Regressed" in report
+    assert "test_demo.py::test_other" in report
 
 
 def test_patch_rejects_paths_outside_project(tmp_path) -> None:

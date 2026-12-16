@@ -11,6 +11,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
+from deflake.isolation import create_isolated_workspace
 from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_result
 from deflake.patch import PatchError, apply_patch, patch_modifies_assertion
 from deflake.report import write_fix_report
@@ -18,6 +19,7 @@ from deflake.runner import (
     IGNORED_DIRS,
     DeflakeError,
     collect_runs,
+    run_full_suite,
 )
 
 MAX_LOG_FILES = 5
@@ -51,6 +53,7 @@ change is needed.
 Guardrails:
 - Prefer fixing the application code. Only change a test when the test itself is wrong, and explain why.
 - You must not weaken assertions, shrink inputs or randomness to fit a threshold, add retries or sleeps to hide failures, or skip or delete tests.
+- Preserve observable behavior. Do not remove work, discard results, or change return values to meet a threshold. Update docstrings and comments that your fix makes false.
 """
 
 
@@ -457,8 +460,17 @@ def build_user_prompt(
                     f"{verification.get('failed')} failed "
                     f"(failure rate {verification.get('failure_rate')})."
                 )
+            full_suite = attempt.get("full_suite")
+            if isinstance(full_suite, dict):
+                suite_status = "passed" if full_suite.get("passed") else "failed"
+                lines.append(f"Full test suite: {suite_status}.")
+                regressions = full_suite.get("regressions")
+                if isinstance(regressions, list) and regressions:
+                    lines.append(
+                        "Regressions: " + ", ".join(str(item) for item in regressions)
+                    )
         lines.append(
-            "The previous attempts did not reach a 0% failure rate. "
+            "The previous attempts did not result in an accepted fix. "
             "Use the feedback and current source to propose a better patch."
         )
 
@@ -483,6 +495,55 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
+
+
+def _logs_from_file(path_value: object) -> list[tuple[str, str]]:
+    if not isinstance(path_value, str) or not path_value:
+        return []
+    path = Path(path_value)
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [(str(path), _truncate(content, MAX_LOG_CHARS))]
+
+
+def _full_suite_with_regressions(
+    *,
+    work_root: Path,
+    original_project_root: Path,
+    attempt_dir: Path,
+    baseline_dir: Path,
+    quiet: bool,
+) -> dict[str, object]:
+    full_suite = run_full_suite(
+        project_root=work_root,
+        output_dir=attempt_dir / "full-suite",
+        quiet=quiet,
+    )
+    regressions: list[str] = []
+    if not full_suite.get("passed"):
+        baseline = run_full_suite(
+            project_root=original_project_root,
+            output_dir=baseline_dir,
+            quiet=quiet,
+        )
+        post_failed = {
+            str(item) for item in full_suite.get("failed_tests", [])  # type: ignore[union-attr]
+        }
+        baseline_failed = {
+            str(item) for item in baseline.get("failed_tests", [])  # type: ignore[union-attr]
+        }
+        if post_failed:
+            regressions = sorted(post_failed - baseline_failed)
+        else:
+            regressions = ["<full suite failed to run>"]
+        full_suite["baseline_passed"] = baseline.get("passed")
+        full_suite["baseline_exit_code"] = baseline.get("exit_code")
+        full_suite["baseline_failed_tests"] = sorted(baseline_failed)
+        full_suite["baseline_log_file"] = baseline.get("log_file")
+    full_suite["regressions"] = regressions
+    return full_suite
 
 
 def _verification_record(summary: dict[str, object]) -> dict[str, object]:
@@ -554,6 +615,10 @@ def fix_test(
         "initial_failure_percentage": None,
         "failure_excerpt": None,
         "fix_type": None,
+        "branch": None,
+        "isolation": None,
+        "full_suite": None,
+        "regressions": [],
         "logs_source": str(logs_path) if logs_path is not None else "initial_run",
         "output_dir": str(fix_dir),
         "summary_file": str(summary_path),
@@ -656,229 +721,299 @@ def fix_test(
                 file=sys.stderr,
             )
 
-    for attempt_number in range(1, max_attempts + 1):
-        attempt_started = time.monotonic()
-        attempt_dir = fix_dir / f"attempt-{attempt_number:02d}"
-        try:
-            attempt_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise DeflakeError(f"cannot create attempt directory {attempt_dir}: {exc}") from exc
+    workspace = create_isolated_workspace(
+        project_root,
+        target,
+        copy_parent=fix_dir,
+    )
+    work_root = workspace.root
+    summary["branch"] = workspace.branch
+    summary["isolation"] = workspace.mode
+    persist_summary()
 
-        attempt_record: dict[str, object] = {
-            "attempt": attempt_number,
-            "diagnosis": None,
-            "fix_type": None,
-            "model_fix_type": None,
-            "fix_type_source": None,
-            "confidence": None,
-            "assertion_modified": False,
-            "patch": None,
-            "changed_files": [],
-            "error": None,
-            "verification": None,
-            "prompt_file": None,
-            "response_file": None,
-            "patch_file": None,
-            "model": None,
-            "served_model": None,
-            "llm_latency_seconds": None,
-            "prompt_tokens": None,
-            "completion_tokens": None,
-            "total_tokens": None,
-            "total_elapsed_seconds": None,
-        }
-
-        sources = collect_source_files(
-            project_root,
-            target,
-            current_logs,
+    if not quiet:
+        print(
+            f"Using isolated {workspace.mode} for branch {workspace.branch} "
+            f"(user working tree untouched)",
+            file=sys.stderr,
+            flush=True,
         )
-        prompt = build_user_prompt(
-            path_arg=path_arg,
-            test_arg=test_arg,
-            target=target,
-            attempt_number=attempt_number,
-            max_attempts=max_attempts,
-            logs=current_logs,
-            sources=sources,
-            previous_attempts=attempts,
-        )
-        prompt_file = attempt_dir / "prompt.txt"
-        prompt_file.write_text(prompt, encoding="utf-8")
-        attempt_record["prompt_file"] = str(prompt_file)
 
-        if not quiet:
-            print(
-                f"Attempt {attempt_number}/{max_attempts}: asking LLM for diagnosis and patch ...",
-                file=sys.stderr,
-                flush=True,
+    try:
+        for attempt_number in range(1, max_attempts + 1):
+            attempt_started = time.monotonic()
+            attempt_dir = fix_dir / f"attempt-{attempt_number:02d}"
+            try:
+                attempt_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise DeflakeError(f"cannot create attempt directory {attempt_dir}: {exc}") from exc
+
+            attempt_record: dict[str, object] = {
+                "attempt": attempt_number,
+                "diagnosis": None,
+                "fix_type": None,
+                "model_fix_type": None,
+                "fix_type_source": None,
+                "confidence": None,
+                "assertion_modified": False,
+                "patch": None,
+                "changed_files": [],
+                "error": None,
+                "verification": None,
+                "full_suite": None,
+                "success": False,
+                "commit": None,
+                "prompt_file": None,
+                "response_file": None,
+                "patch_file": None,
+                "model": None,
+                "served_model": None,
+                "llm_latency_seconds": None,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_tokens": None,
+                "total_elapsed_seconds": None,
+            }
+
+            sources = collect_source_files(
+                work_root,
+                target,
+                current_logs,
             )
-
-        llm_started = time.monotonic()
-        raw_response = generate_patch(SYSTEM_PROMPT, prompt, llm_config)
-        fallback_llm_latency = round(time.monotonic() - llm_started, 4)
-        response_file = attempt_dir / "response.txt"
-        response_file.write_text(str(raw_response), encoding="utf-8")
-        attempt_record["response_file"] = str(response_file)
-        attempt_record["model"] = getattr(raw_response, "model", None) or llm_config.model
-        attempt_record["served_model"] = getattr(raw_response, "served_model", None)
-        llm_latency = getattr(raw_response, "llm_latency_seconds", None)
-        if not isinstance(llm_latency, (int, float)):
-            llm_latency = fallback_llm_latency
-        attempt_record["llm_latency_seconds"] = round(float(llm_latency), 4)
-        for token_field in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            token_value = getattr(raw_response, token_field, None)
-            if isinstance(token_value, int) and not isinstance(token_value, bool):
-                attempt_record[token_field] = token_value
-
-        try:
-            parsed = parse_patch_result(raw_response)
-            diagnosis = parsed.diagnosis
-            patch_text = parsed.patch
-            attempt_record["diagnosis"] = diagnosis
-            attempt_record["patch"] = patch_text or None
-            attempt_record["confidence"] = parsed.confidence
-            attempt_record["model_fix_type"] = parsed.fix_type
-
-            model_fix_type = normalize_fix_type(parsed.fix_type)
-            attempt_record["fix_type"] = model_fix_type
-            attempt_record["fix_type_source"] = (
-                "model" if model_fix_type is not None else None
+            prompt = build_user_prompt(
+                path_arg=path_arg,
+                test_arg=test_arg,
+                target=target,
+                attempt_number=attempt_number,
+                max_attempts=max_attempts,
+                logs=current_logs,
+                sources=sources,
+                previous_attempts=attempts,
             )
+            prompt_file = attempt_dir / "prompt.txt"
+            prompt_file.write_text(prompt, encoding="utf-8")
+            attempt_record["prompt_file"] = str(prompt_file)
 
-            if not patch_text:
-                raise PatchError("LLM returned an empty patch")
-
-            patch_file = attempt_dir / "patch.diff"
-            patch_file.write_text(patch_text + "\n", encoding="utf-8")
-            attempt_record["patch_file"] = str(patch_file)
-
-            changed_files = apply_patch(
-                patch_text,
-                project_root,
-                backup_dir=attempt_dir / "backup",
-            )
-            attempt_record["changed_files"] = changed_files
-            attempt_record["assertion_modified"] = patch_modifies_assertion(patch_text)
-
-            final_fix_type = model_fix_type
-            fix_type_source = "model" if model_fix_type is not None else None
-            if changed_files and all(is_test_file(path) for path in changed_files):
-                if model_fix_type != TEST_CHANGE:
-                    fix_type_source = "patch_inspection"
-                final_fix_type = TEST_CHANGE
-            elif final_fix_type is None and changed_files:
-                final_fix_type = APP_FIX
-                fix_type_source = "inferred"
-            attempt_record["fix_type"] = final_fix_type
-            attempt_record["fix_type_source"] = fix_type_source
-        except (LLMError, PatchError) as exc:
-            error_message = str(exc)
-            attempt_record["error"] = error_message
-            attempt_record["total_elapsed_seconds"] = round(
-                time.monotonic() - attempt_started, 4
-            )
-            if isinstance(attempt_record.get("fix_type"), str):
-                summary["fix_type"] = attempt_record["fix_type"]
-            attempts.append(attempt_record)
-            summary["failure_rate"] = last_failure_rate
-            summary["failure_percentage"] = (
-                round(last_failure_rate * 100, 2)
-                if last_failure_rate is not None
-                else None
-            )
-            persist_summary()
             if not quiet:
                 print(
-                    f"Attempt {attempt_number}/{max_attempts} failed: {error_message}",
-                    file=sys.stderr,
-                )
-            continue
-
-        if not quiet:
-            print(
-                f"Attempt {attempt_number}/{max_attempts}: applied patch to "
-                f"{', '.join(changed_files)}",
-                file=sys.stderr,
-                flush=True,
-            )
-
-        def verification_progress(record: dict[str, object]) -> None:
-            if quiet:
-                return
-            run_number = int(record["run"])
-            interval = max(1, runs // 10)
-            if run_number == 1 or run_number == runs or run_number % interval == 0:
-                print(
-                    f"  verification run {run_number}/{runs}: {record['status']}",
+                    f"Attempt {attempt_number}/{max_attempts}: asking LLM for diagnosis and patch ...",
                     file=sys.stderr,
                     flush=True,
                 )
 
-        verification = collect_runs(
-            project_root=project_root,
-            target=target,
-            path=path_arg,
-            test=test_arg,
-            runs=runs,
-            output_dir=attempt_dir / "runs",
-            quiet=quiet,
-            progress=verification_progress,
-        )
-        verification_record = _verification_record(verification)
-        attempt_record["verification"] = verification_record
-        if isinstance(attempt_record.get("fix_type"), str):
-            summary["fix_type"] = attempt_record["fix_type"]
+            llm_started = time.monotonic()
+            raw_response = generate_patch(SYSTEM_PROMPT, prompt, llm_config)
+            fallback_llm_latency = round(time.monotonic() - llm_started, 4)
+            response_file = attempt_dir / "response.txt"
+            response_file.write_text(str(raw_response), encoding="utf-8")
+            attempt_record["response_file"] = str(response_file)
+            attempt_record["model"] = getattr(raw_response, "model", None) or llm_config.model
+            attempt_record["served_model"] = getattr(raw_response, "served_model", None)
+            llm_latency = getattr(raw_response, "llm_latency_seconds", None)
+            if not isinstance(llm_latency, (int, float)):
+                llm_latency = fallback_llm_latency
+            attempt_record["llm_latency_seconds"] = round(float(llm_latency), 4)
+            for token_field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                token_value = getattr(raw_response, token_field, None)
+                if isinstance(token_value, int) and not isinstance(token_value, bool):
+                    attempt_record[token_field] = token_value
 
-        verification_rate = verification["failure_rate"]
-        if isinstance(verification_rate, (int, float)):
-            last_failure_rate = float(verification_rate)
-            summary["failure_rate"] = last_failure_rate
-            summary["failure_percentage"] = verification["failure_percentage"]
+            try:
+                parsed = parse_patch_result(raw_response)
+                diagnosis = parsed.diagnosis
+                patch_text = parsed.patch
+                attempt_record["diagnosis"] = diagnosis
+                attempt_record["patch"] = patch_text or None
+                attempt_record["confidence"] = parsed.confidence
+                attempt_record["model_fix_type"] = parsed.fix_type
 
-        if verification["failed"] == 0:
+                model_fix_type = normalize_fix_type(parsed.fix_type)
+                attempt_record["fix_type"] = model_fix_type
+                attempt_record["fix_type_source"] = (
+                    "model" if model_fix_type is not None else None
+                )
+
+                if not patch_text:
+                    raise PatchError("LLM returned an empty patch")
+
+                patch_file = attempt_dir / "patch.diff"
+                patch_file.write_text(patch_text + "\n", encoding="utf-8")
+                attempt_record["patch_file"] = str(patch_file)
+
+                changed_files = apply_patch(
+                    patch_text,
+                    work_root,
+                    backup_dir=attempt_dir / "backup",
+                )
+                attempt_record["changed_files"] = changed_files
+                attempt_record["assertion_modified"] = patch_modifies_assertion(patch_text)
+
+                final_fix_type = model_fix_type
+                fix_type_source = "model" if model_fix_type is not None else None
+                if changed_files and all(is_test_file(path) for path in changed_files):
+                    if model_fix_type != TEST_CHANGE:
+                        fix_type_source = "patch_inspection"
+                    final_fix_type = TEST_CHANGE
+                elif final_fix_type is None and changed_files:
+                    final_fix_type = APP_FIX
+                    fix_type_source = "inferred"
+                attempt_record["fix_type"] = final_fix_type
+                attempt_record["fix_type_source"] = fix_type_source
+
+                commit_line = " ".join((diagnosis or target).split())[:120]
+                attempt_record["commit"] = workspace.commit(
+                    f"deflake attempt {attempt_number}: {commit_line}"
+                )
+            except (LLMError, PatchError) as exc:
+                error_message = str(exc)
+                attempt_record["error"] = error_message
+                attempt_record["total_elapsed_seconds"] = round(
+                    time.monotonic() - attempt_started, 4
+                )
+                if isinstance(attempt_record.get("fix_type"), str):
+                    summary["fix_type"] = attempt_record["fix_type"]
+                attempts.append(attempt_record)
+                summary["failure_rate"] = last_failure_rate
+                summary["failure_percentage"] = (
+                    round(last_failure_rate * 100, 2)
+                    if last_failure_rate is not None
+                    else None
+                )
+                persist_summary()
+                if not quiet:
+                    print(
+                        f"Attempt {attempt_number}/{max_attempts} failed: {error_message}",
+                        file=sys.stderr,
+                    )
+                continue
+
+            if not quiet:
+                print(
+                    f"Attempt {attempt_number}/{max_attempts}: applied patch to "
+                    f"{', '.join(changed_files)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            def verification_progress(record: dict[str, object]) -> None:
+                if quiet:
+                    return
+                run_number = int(record["run"])
+                interval = max(1, runs // 10)
+                if run_number == 1 or run_number == runs or run_number % interval == 0:
+                    print(
+                        f"  verification run {run_number}/{runs}: {record['status']}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            verification = collect_runs(
+                project_root=work_root,
+                target=target,
+                path=path_arg,
+                test=test_arg,
+                runs=runs,
+                output_dir=attempt_dir / "runs",
+                quiet=quiet,
+                progress=verification_progress,
+            )
+            verification_record = _verification_record(verification)
+            attempt_record["verification"] = verification_record
+            if isinstance(attempt_record.get("fix_type"), str):
+                summary["fix_type"] = attempt_record["fix_type"]
+
+            verification_rate = verification["failure_rate"]
+            if isinstance(verification_rate, (int, float)):
+                last_failure_rate = float(verification_rate)
+                summary["failure_rate"] = last_failure_rate
+                summary["failure_percentage"] = verification["failure_percentage"]
+
+            if verification["failed"] == 0:
+                if not quiet:
+                    print(
+                        f"Attempt {attempt_number}/{max_attempts}: target test verified "
+                        f"{verification['passed']}/{verification['runs']} passed; "
+                        "running full test suite ...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                full_suite = _full_suite_with_regressions(
+                    work_root=work_root,
+                    original_project_root=project_root,
+                    attempt_dir=attempt_dir,
+                    baseline_dir=fix_dir / "baseline-full-suite",
+                    quiet=quiet,
+                )
+                attempt_record["full_suite"] = full_suite
+                summary["full_suite"] = full_suite
+                regressions = full_suite.get("regressions")
+                regression_list = (
+                    [str(item) for item in regressions]
+                    if isinstance(regressions, list)
+                    else []
+                )
+                summary["regressions"] = regression_list
+                attempt_record["total_elapsed_seconds"] = round(
+                    time.monotonic() - attempt_started, 4
+                )
+                if regression_list:
+                    attempt_record["success"] = False
+                    attempts.append(attempt_record)
+                    full_suite_logs = _logs_from_file(full_suite.get("log_file"))
+                    if full_suite_logs:
+                        current_logs = full_suite_logs
+                    persist_summary()
+                    if not quiet:
+                        print(
+                            f"Attempt {attempt_number}/{max_attempts}: full suite "
+                            f"regressed ({', '.join(regression_list)}); counts as failed.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    continue
+
+                attempt_record["success"] = True
+                attempts.append(attempt_record)
+                summary["success"] = True
+                summary["fixed"] = True
+                summary["failure_rate"] = 0.0
+                summary["failure_percentage"] = 0.0
+                persist_summary()
+                if not quiet:
+                    print(
+                        f"Attempt {attempt_number}/{max_attempts}: verified "
+                        f"{verification['passed']}/{verification['runs']} passed "
+                        "(0% failure rate) with no full-suite regressions.",
+                        file=sys.stderr,
+                    )
+                return summary
+
+            current_logs = load_failing_logs_from_summary(verification)
+            if not current_logs:
+                raise DeflakeError(
+                    f"verification on attempt {attempt_number} had failures but no failing logs"
+                )
+            verification_record["failure_excerpt"] = extract_assertion_excerpt(current_logs)
             attempt_record["total_elapsed_seconds"] = round(
                 time.monotonic() - attempt_started, 4
             )
             attempts.append(attempt_record)
-            summary["success"] = True
-            summary["fixed"] = True
-            summary["failure_rate"] = 0.0
-            summary["failure_percentage"] = 0.0
             persist_summary()
             if not quiet:
                 print(
-                    f"Attempt {attempt_number}/{max_attempts}: verified "
-                    f"{verification['passed']}/{verification['runs']} passed "
-                    "(0% failure rate).",
+                    f"Attempt {attempt_number}/{max_attempts}: failure rate is "
+                    f"{verification['failure_percentage']}% "
+                    f"({verification['failed']}/{verification['runs']}); trying again.",
                     file=sys.stderr,
                 )
-            return summary
 
-        current_logs = load_failing_logs_from_summary(verification)
-        if not current_logs:
-            raise DeflakeError(
-                f"verification on attempt {attempt_number} had failures but no failing logs"
-            )
-        verification_record["failure_excerpt"] = extract_assertion_excerpt(current_logs)
-        attempt_record["total_elapsed_seconds"] = round(
-            time.monotonic() - attempt_started, 4
+        summary["success"] = False
+        summary["fixed"] = False
+        summary["failure_rate"] = last_failure_rate
+        summary["failure_percentage"] = (
+            round(last_failure_rate * 100, 2) if last_failure_rate is not None else None
         )
-        attempts.append(attempt_record)
         persist_summary()
-        if not quiet:
-            print(
-                f"Attempt {attempt_number}/{max_attempts}: failure rate is "
-                f"{verification['failure_percentage']}% "
-                f"({verification['failed']}/{verification['runs']}); trying again.",
-                file=sys.stderr,
-            )
-
-    summary["success"] = False
-    summary["fixed"] = False
-    summary["failure_rate"] = last_failure_rate
-    summary["failure_percentage"] = (
-        round(last_failure_rate * 100, 2) if last_failure_rate is not None else None
-    )
-    persist_summary()
-    return summary
+        return summary
+    finally:
+        workspace.cleanup()

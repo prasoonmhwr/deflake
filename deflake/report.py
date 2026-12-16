@@ -110,6 +110,16 @@ def _attempt_error_text(attempt: dict[str, Any]) -> str:
     error = attempt.get("error")
     if isinstance(error, str) and error.strip():
         return error.strip()
+    full_suite = attempt.get("full_suite")
+    if isinstance(full_suite, dict):
+        regressions = full_suite.get("regressions")
+        if isinstance(regressions, list) and regressions:
+            return "Full-suite regressions: " + ", ".join(str(item) for item in regressions)
+        if full_suite.get("passed") is False:
+            failed_tests = full_suite.get("failed_tests")
+            if isinstance(failed_tests, list) and failed_tests:
+                return "Full suite failed: " + ", ".join(str(item) for item in failed_tests)
+            return "Full suite failed"
     verification = attempt.get("verification")
     if isinstance(verification, dict):
         failed = verification.get("failed")
@@ -120,6 +130,33 @@ def _attempt_error_text(attempt: dict[str, Any]) -> str:
             runs = verification.get("runs")
             return f"Verification failed: {failed}/{runs} runs failed"
     return "-"
+
+
+def _attempt_succeeded(attempt: dict[str, Any]) -> bool:
+    recorded = attempt.get("success")
+    if isinstance(recorded, bool):
+        return recorded
+    verification = attempt.get("verification")
+    if not isinstance(verification, dict) or verification.get("failed") != 0:
+        return False
+    full_suite = attempt.get("full_suite")
+    if isinstance(full_suite, dict):
+        regressions = full_suite.get("regressions")
+        if isinstance(regressions, list) and regressions:
+            return False
+    return True
+
+
+def _full_suite_status(attempt: dict[str, Any]) -> str:
+    full_suite = attempt.get("full_suite")
+    if not isinstance(full_suite, dict):
+        return "Not run"
+    regressions = full_suite.get("regressions")
+    if isinstance(regressions, list) and regressions:
+        return "Regressed"
+    if full_suite.get("passed"):
+        return "Passed"
+    return "Failed"
 
 
 def _verification_counts(verification: dict[str, Any] | None) -> tuple[int, int]:
@@ -265,8 +302,8 @@ def _primary_attempt(summary: dict[str, Any]) -> dict[str, Any] | None:
         verification = attempt.get("verification")
         if (
             isinstance(verification, dict)
-            and verification.get("failed") == 0
             and isinstance(verification.get("failure_rate"), (int, float))
+            and _attempt_succeeded(attempt)
         ):
             fixed_attempts.append(attempt)
     if fixed_attempts:
@@ -359,6 +396,29 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     )
     rule_of_three_text = _rule_of_three_text(verification)
 
+    branch = summary.get("branch")
+    branch_text = (
+        _inline_code(branch)
+        if isinstance(branch, str) and branch.strip()
+        else "not created"
+    )
+    full_suite: dict[str, Any] | None = None
+    if primary is not None and isinstance(primary.get("full_suite"), dict):
+        full_suite = primary["full_suite"]
+    elif isinstance(summary.get("full_suite"), dict):
+        full_suite = summary["full_suite"]
+
+    if isinstance(full_suite, dict):
+        suite_regressions = full_suite.get("regressions")
+        if isinstance(suite_regressions, list) and suite_regressions:
+            full_suite_summary = f"failed ({len(suite_regressions)} regression(s))"
+        elif full_suite.get("passed"):
+            full_suite_summary = "passed"
+        else:
+            full_suite_summary = "failed (no new regressions)"
+    else:
+        full_suite_summary = "not run"
+
     diagnosis = ""
     patch = ""
     changed_files: list[str] = []
@@ -386,11 +446,13 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         "",
         f"- **Target:** {_inline_code(target)}",
         "- **Project root:** `.`",
+        f"- **Branch:** {branch_text}",
         f"- **Status:** {status}",
         f"- **Fix type:** {fix_type}",
         f"- **Before failure rate:** {before_text}",
         f"- **After failure rate:** {after_text}",
         f"- **Attempts:** {attempts_text}",
+        f"- **Full suite:** {full_suite_summary}",
         f"- **Confidence:** {confidence_note}",
         f"- **Rule of three upper bound:** {rule_of_three_text}",
     ]
@@ -444,12 +506,47 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     else:
         lines.append("No patch was produced.")
 
+    lines.extend(["", "## Full suite", ""])
+    if isinstance(full_suite, dict):
+        suite_result = "passed" if full_suite.get("passed") else "failed"
+        lines.append(f"- **Result:** {suite_result}")
+        failed_tests = full_suite.get("failed_tests")
+        failed_names = (
+            [str(item) for item in failed_tests]
+            if isinstance(failed_tests, list)
+            else []
+        )
+        lines.append(
+            "- **Failed tests:** "
+            + (", ".join(_inline_code(name) for name in failed_names) if failed_names else "none")
+        )
+        regressions = full_suite.get("regressions")
+        regression_names = (
+            [str(item) for item in regressions]
+            if isinstance(regressions, list)
+            else []
+        )
+        lines.append(
+            "- **Regressions:** "
+            + (", ".join(_inline_code(name) for name in regression_names) if regression_names else "none")
+        )
+        if "baseline_passed" in full_suite:
+            baseline_result = "passed" if full_suite.get("baseline_passed") else "failed"
+            lines.append(f"- **Baseline full suite:** {baseline_result}")
+        log_file = full_suite.get("log_file")
+        if isinstance(log_file, str) and log_file:
+            lines.append(
+                f"- **Log:** {_inline_code(_relative_path(log_file, project_root))}"
+            )
+    else:
+        lines.append("Full suite was not run.")
+
     lines.extend(["", "## Attempt history", ""])
     if attempts_list:
         lines.extend(
             [
-                "| Attempt | Result | Failure rate | Fix type | Model | LLM latency | Tokens (prompt/completion/total) | Total elapsed | Error | Diagnosis |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Attempt | Result | Full suite | Failure rate | Fix type | Model | LLM latency | Tokens (prompt/completion/total) | Total elapsed | Error | Diagnosis |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for index, attempt in enumerate(attempts_list, start=1):
@@ -465,8 +562,19 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                     and isinstance(attempt_verification.get("runs"), int)
                 ):
                     failed = attempt_verification["runs"] - attempt_verification["passed"]
+                attempt_full_suite = attempt.get("full_suite")
+                suite_regressions = (
+                    attempt_full_suite.get("regressions")
+                    if isinstance(attempt_full_suite, dict)
+                    else None
+                )
                 if failed == 0:
-                    result = "Fixed"
+                    if isinstance(suite_regressions, list) and suite_regressions:
+                        result = "Failed: regression"
+                    elif _attempt_succeeded(attempt):
+                        result = "Fixed"
+                    else:
+                        result = "Failed"
                 else:
                     result = "Still flaky"
                 rate_text = _format_failure_rate(
@@ -491,6 +599,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             cells = [
                 str(attempt_number),
                 result,
+                _full_suite_status(attempt),
                 rate_text,
                 _table_cell(attempt_fix_type, limit=60),
                 _table_cell(_format_model(attempt), limit=100),

@@ -15,6 +15,9 @@ suite contains two intentionally probabilistic failures:
   roughly 20% of runs. The test itself has no randomness; it asserts a fixed
   deadline.
 
+A deterministic demo behavior test also verifies that a cache miss returns the
+recomputed value (`<key>:recomputed`).
+
 The failure rates are approximate and can vary with platform load and thread
 scheduling. These tests are teaching fixtures, not a model for production
 testing.
@@ -126,38 +129,49 @@ each proposed patch.
 1. It gathers failing logs. Pass `--logs` with an existing run artifact
    directory or log file to reuse logs; otherwise it runs the test
    `--initial-runs` times (default: 50) to collect failing examples.
-2. It gathers the test file, source files referenced in tracebacks, and
-   project modules reachable through Python imports.
-3. It sends the failing logs, source, and any previous attempts to the
+2. It creates an isolated workspace: a git worktree on a new branch named
+   `deflake/<test-name>` when the project is a git repository, or an isolated
+   copy otherwise. The user's working tree is never modified. The branch name
+   is reported in the JSON summary and markdown report.
+3. It gathers the test file, source files referenced in tracebacks, and
+   project modules reachable through Python imports from the isolated
+   workspace.
+4. It sends the failing logs, source, and any previous attempts to the
    configured LLM and asks for a JSON response containing `diagnosis`,
    `fix_type`, `confidence`, and a unified diff `patch`. Patch mechanics are
-   kept out of the diagnosis field.
-4. It validates and applies the patch inside the project root, recomputing hunk
-   counts and tolerating shifted hunk positions, and saves a backup of changed
-   files under the attempt directory.
-5. It runs the test 200 times in Docker using about 8 parallel containers. If
-   the failure rate is 0%, `fix` stops successfully; otherwise it uses the new
-   failing logs and current source for the next attempt, up to 5 attempts. The
-   speedup is logged and recorded in the summary.
+   kept out of the diagnosis field. The prompt requires observable behavior to
+   be preserved and docstrings/comments to stay accurate.
+5. It validates and applies the patch inside the isolated workspace, recomputes
+   hunk counts, tolerates shifted hunk positions, saves a backup, and commits
+   the attempt to the fix branch in git mode.
+6. It runs the target test 200 times in Docker using about 8 parallel
+   containers, printing progress in run order. If the target still fails, it
+   uses the new failing logs for the next attempt, up to 5 attempts.
+7. Once the target test passes, it runs the full test suite. Failures that were
+   not present in the baseline full suite are reported as regressions; a fix
+   with regressions counts as failed and triggers another attempt. The
+   full-suite result is included in the report.
 
-The command prints a JSON summary containing `success`, `fixed`,
-`failure_rate`, `initial_failure_rate`, `report_file`, parallel worker and
-speedup details, and per-attempt details.
-It exits 0 when the failure rate reaches 0% and 1 when all attempts are
-exhausted or an operational error occurs. Applied patches remain in the working
-tree so they can be inspected; every patch, backup, prompt, LLM response, and
-verification log is saved under `.deflake/fixes/<fix-id>/`.
+The command prints a JSON summary containing `success`, `fixed`, `branch`,
+`failure_rate`, `initial_failure_rate`, `report_file`, `full_suite`, parallel
+worker and speedup details, and per-attempt details.
+It exits 0 when the target passes with no full-suite regressions and 1 when all
+attempts are exhausted or an operational error occurs. Every patch, backup,
+prompt, LLM response, full-suite log, and verification log is saved under
+`.deflake/fixes/<fix-id>/`.
 
 ### Markdown report
 
 Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 `report_file` in the JSON summary). The report contains:
 
+- The isolated branch name (`deflake/<test-name>`)
 - The diagnosis and fix type (`app fix` or `test change`) from the successful
   or final patch attempt, with a **Needs human review** warning for test changes
 - An **Assertion modified** warning if the patch changes an assert line or
   loosens a numeric threshold
 - The unified diff that was applied
+- Full-suite result, failed tests, regressions, and the full-suite log path
 - Before and after failure rates with failed/run counts (for example,
   `16.0% (8/50 failed)`)
 - An excerpt of the initial failing assertion

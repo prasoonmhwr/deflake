@@ -28,6 +28,12 @@ def test_counter_is_safe_for_concurrent_updates() -> None:
     assert counter.value == 2
 
 
+def test_cache_miss_returns_recomputed_value(monkeypatch) -> None:
+    monkeypatch.setattr("demo.app.random.random", lambda: 0.0)
+
+    assert get_cached_value("report") == "report:recomputed"
+
+
 def test_operation_finishes_before_deadline() -> None:
     started_at = time.perf_counter()
     get_cached_value("report")

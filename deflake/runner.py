@@ -341,9 +341,9 @@ def _docker_run_command(
     docker: str,
     image_tag: str,
     project_root: Path,
-    target: str,
+    target: str | None,
 ) -> list[str]:
-    return [
+    command = [
         docker,
         "run",
         "--rm",
@@ -363,8 +363,10 @@ def _docker_run_command(
         "no:cacheprovider",
         "--color=no",
         "-q",
-        target,
     ]
+    if target:
+        command.append(target)
+    return command
 
 
 def _write_summary(path: Path, summary: dict[str, object]) -> None:
@@ -432,6 +434,7 @@ def collect_runs(
     command = _docker_run_command(docker, image_tag, project_root, target)
     results_by_run: dict[int, dict[str, object]] = {}
     total_run_seconds = 0.0
+    next_progress_run = 1
 
     def execute_run(run_number: int) -> tuple[int, int, str, float]:
         started = time.monotonic()
@@ -504,8 +507,10 @@ def collect_runs(
             summary["failure_percentage"] = round((failed / runs) * 100, 2)
             _write_summary(summary_path, summary)
 
-            if progress is not None:
-                progress(record)
+            while next_progress_run in results_by_run:
+                if progress is not None:
+                    progress(results_by_run[next_progress_run])
+                next_progress_run += 1
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
 
@@ -526,3 +531,86 @@ def collect_runs(
             flush=True,
         )
     return summary
+
+
+def _parse_failed_tests(output: str) -> list[str]:
+    failed: list[str] = []
+    seen: set[str] = set()
+    for line in output.splitlines():
+        match = re.match(r"^(?:FAILED|ERROR)\s+(\S+)", line)
+        if match is None:
+            match = re.search(r"^(\S+::\S+)\s+(?:FAILED|ERROR)\b", line)
+        if match is None:
+            continue
+        name = match.group(1).rstrip(":")
+        if name not in seen:
+            seen.add(name)
+            failed.append(name)
+    return failed
+
+
+def run_full_suite(
+    *,
+    project_root: Path,
+    output_dir: Path,
+    quiet: bool = False,
+) -> dict[str, object]:
+    project_root = project_root.resolve()
+    docker = _docker_executable()
+    image_tag = _build_image(docker, project_root, quiet=quiet)
+
+    suite_id = (
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
+    artifact_dir = output_dir / suite_id
+    try:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DeflakeError(f"cannot create output directory {artifact_dir}: {exc}") from exc
+
+    log_file = artifact_dir / "full-suite.log"
+    command = _docker_run_command(docker, image_tag, project_root, None)
+    started = time.monotonic()
+    completed = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    duration_seconds = round(time.monotonic() - started, 4)
+    output = completed.stdout or ""
+    log_file.write_text(output, encoding="utf-8")
+
+    if completed.returncode in (125, 126, 127):
+        raise DeflakeError(
+            f"Docker failed on full test suite (exit {completed.returncode}). "
+            f"See {log_file}:\n{output.strip()}"
+        )
+
+    failed_tests = _parse_failed_tests(output)
+    passed = completed.returncode == 0
+    result: dict[str, object] = {
+        "passed": passed,
+        "exit_code": completed.returncode,
+        "failed_tests": failed_tests,
+        "log_file": str(log_file),
+        "output_dir": str(artifact_dir),
+        "duration_seconds": duration_seconds,
+    }
+    result_file = artifact_dir / "full-suite.json"
+    result_file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    result["result_file"] = str(result_file)
+
+    if not quiet:
+        failed_summary = ", ".join(failed_tests) if failed_tests else f"exit {completed.returncode}"
+        status = "passed" if passed else f"failed ({failed_summary})"
+        print(
+            f"Full suite {status} in {duration_seconds:.2f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+    return result
