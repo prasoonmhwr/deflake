@@ -1,6 +1,7 @@
 """Small application with an intentionally unsafe counter and a real cache."""
 
 import random
+import threading
 import time
 
 SLOW_COMPUTE_RATE = 0.2
@@ -9,15 +10,17 @@ _CACHE: dict[str, str] = {}
 
 
 class Counter:
-    """A counter whose increment is vulnerable to concurrent updates."""
+    """A counter safe for concurrent updates."""
 
     def __init__(self) -> None:
         self.value = 0
+        self._lock = threading.Lock()
 
     def increment(self) -> None:
-        current = self.value
-        time.sleep(0.001)
-        self.value = current + 1
+        with self._lock:
+            current = self.value
+            time.sleep(0.001)
+            self.value = current + 1
 
 
 def clear_cache() -> None:
