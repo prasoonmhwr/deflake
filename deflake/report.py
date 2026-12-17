@@ -159,6 +159,31 @@ def _full_suite_status(attempt: dict[str, Any]) -> str:
     return "Failed"
 
 
+def _suite_scope_text(record: dict[str, Any] | None, summary: dict[str, Any]) -> str:
+    scope = record.get("scope") if isinstance(record, dict) else None
+    if not isinstance(scope, str) or not scope:
+        scope = summary.get("suite_scope")
+    if not isinstance(scope, str) or not scope:
+        scope = "."
+    if scope != "." and not scope.endswith("/"):
+        scope += "/"
+    return scope
+
+
+def _suite_result_label(record: dict[str, Any] | None) -> str:
+    if not isinstance(record, dict):
+        return "not run"
+    if record.get("passed"):
+        return "passed"
+    regressions = record.get("regressions")
+    if isinstance(regressions, list) and regressions:
+        return f"failed ({len(regressions)} regression(s))"
+    failed_tests = record.get("failed_tests")
+    if isinstance(failed_tests, list) and failed_tests:
+        return f"failed ({len(failed_tests)} failed test(s), no new regressions)"
+    return "failed"
+
+
 def _verification_counts(verification: dict[str, Any] | None) -> tuple[int, int]:
     if not isinstance(verification, dict):
         return 0, 0
@@ -407,17 +432,15 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         full_suite = primary["full_suite"]
     elif isinstance(summary.get("full_suite"), dict):
         full_suite = summary["full_suite"]
-
-    if isinstance(full_suite, dict):
-        suite_regressions = full_suite.get("regressions")
-        if isinstance(suite_regressions, list) and suite_regressions:
-            full_suite_summary = f"failed ({len(suite_regressions)} regression(s))"
-        elif full_suite.get("passed"):
-            full_suite_summary = "passed"
-        else:
-            full_suite_summary = "failed (no new regressions)"
-    else:
-        full_suite_summary = "not run"
+    baseline_suite = (
+        summary.get("baseline_full_suite")
+        if isinstance(summary.get("baseline_full_suite"), dict)
+        else None
+    )
+    baseline_suite_summary = _suite_result_label(baseline_suite)
+    after_fix_suite_summary = _suite_result_label(full_suite)
+    baseline_scope = _suite_scope_text(baseline_suite, summary)
+    after_fix_scope = _suite_scope_text(full_suite, summary)
 
     diagnosis = ""
     patch = ""
@@ -452,7 +475,8 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         f"- **Before failure rate:** {before_text}",
         f"- **After failure rate:** {after_text}",
         f"- **Attempts:** {attempts_text}",
-        f"- **Full suite:** {full_suite_summary}",
+        f"- **baseline full suite:** {baseline_suite_summary} (scope: `{baseline_scope}`)",
+        f"- **after fix full suite:** {after_fix_suite_summary} (scope: `{after_fix_scope}`)",
         f"- **Confidence:** {confidence_note}",
         f"- **Rule of three upper bound:** {rule_of_three_text}",
     ]
@@ -477,6 +501,32 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 "> **Assertion modified:** This patch changes an assert line or "
                 "loosens a numeric threshold. Confirm the fix does not weaken the "
                 "test.",
+            ]
+        )
+
+    masked_attempts = [
+        attempt
+        for attempt in attempts_list
+        if isinstance(attempt, dict) and attempt.get("masks_failure_path")
+    ]
+    if masked_attempts or summary.get("masks_failure_path"):
+        details = []
+        for attempt in masked_attempts:
+            terms = attempt.get("mask_terms")
+            terms_text = (
+                ", ".join(str(item) for item in terms)
+                if isinstance(terms, list) and terms
+                else "monkeypatch/mock/patch/seed/freeze"
+            )
+            details.append(f"attempt {attempt.get('attempt')}: {terms_text}")
+        detail_text = f" ({'; '.join(details)})" if details else ""
+        lines.extend(
+            [
+                "",
+                "> **WARNING — failure path masked (`masks_failure_path: true`):** "
+                "A test-change patch added monkeypatch/mock/patch/seed/freeze to "
+                f"mask the failing code path{detail_text}. This hides the failure "
+                "instead of fixing it and must not be merged without human review.",
             ]
         )
 
@@ -507,10 +557,18 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         lines.append("No patch was produced.")
 
     lines.extend(["", "## Full suite", ""])
-    if isinstance(full_suite, dict):
-        suite_result = "passed" if full_suite.get("passed") else "failed"
-        lines.append(f"- **Result:** {suite_result}")
-        failed_tests = full_suite.get("failed_tests")
+
+    def append_suite_details(label: str, record: dict[str, Any] | None) -> None:
+        lines.extend([f"### {label}", ""])
+        if not isinstance(record, dict):
+            lines.append(f"{label} full suite was not run.")
+            lines.append("")
+            return
+        lines.append(
+            f"- **Result:** {'passed' if record.get('passed') else 'failed'}"
+        )
+        lines.append(f"- **Scope:** {_inline_code(_suite_scope_text(record, summary))}")
+        failed_tests = record.get("failed_tests")
         failed_names = (
             [str(item) for item in failed_tests]
             if isinstance(failed_tests, list)
@@ -518,28 +576,38 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         )
         lines.append(
             "- **Failed tests:** "
-            + (", ".join(_inline_code(name) for name in failed_names) if failed_names else "none")
+            + (
+                ", ".join(_inline_code(name) for name in failed_names)
+                if failed_names
+                else "none"
+            )
         )
-        regressions = full_suite.get("regressions")
-        regression_names = (
-            [str(item) for item in regressions]
-            if isinstance(regressions, list)
-            else []
-        )
-        lines.append(
-            "- **Regressions:** "
-            + (", ".join(_inline_code(name) for name in regression_names) if regression_names else "none")
-        )
-        if "baseline_passed" in full_suite:
-            baseline_result = "passed" if full_suite.get("baseline_passed") else "failed"
-            lines.append(f"- **Baseline full suite:** {baseline_result}")
-        log_file = full_suite.get("log_file")
+        if label == "after fix":
+            regressions = record.get("regressions")
+            regression_names = (
+                [str(item) for item in regressions]
+                if isinstance(regressions, list)
+                else []
+            )
+            lines.append(
+                "- **Regressions:** "
+                + (
+                    ", ".join(_inline_code(name) for name in regression_names)
+                    if regression_names
+                    else "none"
+                )
+            )
+        log_file = record.get("log_file")
         if isinstance(log_file, str) and log_file:
             lines.append(
                 f"- **Log:** {_inline_code(_relative_path(log_file, project_root))}"
             )
-    else:
-        lines.append("Full suite was not run.")
+        lines.append("")
+
+    append_suite_details("baseline", baseline_suite)
+    append_suite_details("after fix", full_suite)
+    if lines and lines[-1] == "":
+        lines.pop()
 
     lines.extend(["", "## Attempt history", ""])
     if attempts_list:
@@ -554,7 +622,10 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 continue
             attempt_number = attempt.get("attempt", index)
             attempt_verification = attempt.get("verification")
-            if isinstance(attempt_verification, dict):
+            if attempt.get("masks_failure_path"):
+                result = "Failed: masked path"
+                rate_text = "not verified"
+            elif isinstance(attempt_verification, dict):
                 failed = attempt_verification.get("failed")
                 if (
                     not isinstance(failed, int)

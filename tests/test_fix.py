@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 from deflake.cli import main
+from deflake.fixer import resolve_full_suite_scope
 from deflake.llm import LLMResponse, parse_patch_response
 from deflake.patch import PatchError, apply_patch
 
@@ -177,8 +178,11 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     assert "**Before failure rate:** 100.0% (3/3 failed)" in report
     assert "**After failure rate:** 0.0% (0/4 failed)" in report
     assert "**Needs human review:**" in report
-    assert "**Full suite:** passed" in report
+    assert "**baseline full suite:** passed (scope: `.`)" in report
+    assert "**after fix full suite:** passed (scope: `.`)" in report
     assert "## Full suite" in report
+    assert "### baseline" in report
+    assert "### after fix" in report
     assert "**Result:** passed" in report
     assert "The flag is still broken." in report
     assert "```diff" in report
@@ -293,11 +297,17 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
 ) -> None:
     project, test_file = make_project(tmp_path)
     install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     subprocess.run(["git", "init", "-q"], cwd=project, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=project, check=True)
     subprocess.run(["git", "add", "."], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=project, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial"],
+        cwd=project,
+        check=True,
+    )
 
     old = test_file.read_text(encoding="utf-8")
     new_with_regression = (
@@ -411,6 +421,8 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
     report = Path(summary["report_file"]).read_text(encoding="utf-8")
     assert "**Branch:** `deflake/test_flaky`" in report
     assert "## Full suite" in report
+    assert "### baseline" in report
+    assert "### after fix" in report
     assert "Failed: regression" in report
     assert "Regressed" in report
     assert "test_demo.py::test_other" in report
@@ -432,6 +444,98 @@ def test_patch_rejects_paths_outside_project(tmp_path) -> None:
         assert "parent-directory" in str(exc)
     else:
         raise AssertionError("expected patch to be rejected")
+
+
+def test_fix_scope_resolves_nested_project_directory(tmp_path) -> None:
+    project = tmp_path / "repo"
+    test_file = project / "demo" / "tests" / "test_flaky.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_x():\n    pass\n", encoding="utf-8")
+    root_file = project / "test_root.py"
+    root_file.write_text("def test_root():\n    pass\n", encoding="utf-8")
+
+    assert resolve_full_suite_scope(project, "demo/tests/test_flaky.py::test_x") == (
+        "demo",
+        "demo/",
+    )
+    assert resolve_full_suite_scope(project, "demo/tests") == ("demo", "demo/")
+    assert resolve_full_suite_scope(project, "test_root.py::test_root") == (None, ".")
+
+
+def test_fix_rejects_test_change_that_masks_failure_path_and_retries(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project, test_file = make_project(tmp_path)
+    install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
+    old = test_file.read_text(encoding="utf-8")
+    masked_test = old.replace(
+        "def test_flaky():",
+        "def test_flaky(monkeypatch):\n"
+        "    monkeypatch.setattr('demo.app.random.random', lambda: 0.0)\n",
+    )
+    final_content = old.replace("BROKEN = True", "FIXED = True")
+    masked_patch = make_diff("test_demo.py", old, masked_test)
+    final_patch = make_diff("test_demo.py", old, final_content)
+    calls: list[str] = []
+
+    def fake_generate(system_prompt, user_prompt, config):
+        calls.append(user_prompt)
+        if len(calls) == 1:
+            return json.dumps(
+                {
+                    "diagnosis": "Mask the test instead of fixing it.",
+                    "fix_type": "test change",
+                    "patch": masked_patch,
+                }
+            )
+        return json.dumps(
+            {
+                "diagnosis": "Fix the application state.",
+                "fix_type": "app fix",
+                "patch": final_patch,
+            }
+        )
+
+    monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
+
+    exit_code = main(
+        [
+            "fix",
+            str(test_file),
+            "test_flaky",
+            "--runs",
+            "2",
+            "--attempts",
+            "1",
+            "--initial-runs",
+            "1",
+            "--quiet",
+            "--output-dir",
+            str(tmp_path / "fixes"),
+        ]
+    )
+
+    assert exit_code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert len(calls) == 2
+    assert len(summary["attempts"]) == 2
+    assert summary["masks_failure_path"] is True
+
+    first, second = summary["attempts"]
+    assert first["masks_failure_path"] is True
+    assert "monkeypatch" in first["mask_terms"]
+    assert first["verification"] is None
+    assert first["success"] is False
+    assert "masks_failure_path" in first["error"]
+    assert second["masks_failure_path"] is False
+    assert second["success"] is True
+    assert "masks_failure_path: true" in calls[1]
+    assert "monkeypatch" in calls[1]
+
+    report = Path(summary["report_file"]).read_text(encoding="utf-8")
+    assert "WARNING — failure path masked" in report
+    assert "masks_failure_path: true" in report
+    assert "Failed: masked path" in report
 
 
 def test_parse_patch_response_accepts_fenced_json() -> None:

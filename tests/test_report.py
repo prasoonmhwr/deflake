@@ -111,6 +111,49 @@ def test_report_lowers_confidence_for_small_verification_count() -> None:
     assert "15.0% upper bound at 95% confidence (rule of three: 3/20" in report
 
 
+def test_report_labels_baseline_and_after_fix_full_suite_scope() -> None:
+    summary = make_summary()
+    summary["suite_scope"] = "demo/"
+    summary["baseline_full_suite"] = {
+        "passed": True,
+        "failed_tests": [],
+        "scope": "demo",
+        "log_file": "/abs/project/.deflake/baseline.log",
+    }
+    summary["attempts"][1]["full_suite"] = {
+        "passed": False,
+        "failed_tests": ["demo/tests/test_x.py::test_regression"],
+        "regressions": ["demo/tests/test_x.py::test_regression"],
+        "scope": "demo",
+        "log_file": "/abs/project/.deflake/after.log",
+    }
+
+    report = render_fix_report(summary)
+
+    assert "**baseline full suite:** passed (scope: `demo/`)" in report
+    assert "**after fix full suite:** failed (1 regression(s)) (scope: `demo/`)" in report
+    assert "### baseline" in report
+    assert "### after fix" in report
+    assert "- **Scope:** `demo/`" in report
+    assert "`demo/tests/test_x.py::test_regression`" in report
+    assert "`.deflake/baseline.log`" in report
+    assert "`.deflake/after.log`" in report
+    assert "/abs/project" not in report
+
+
+def test_report_warns_for_masked_failure_path() -> None:
+    summary = make_summary()
+    summary["masks_failure_path"] = True
+    summary["attempts"][0]["masks_failure_path"] = True
+    summary["attempts"][0]["mask_terms"] = ["monkeypatch"]
+
+    report = render_fix_report(summary)
+
+    assert "WARNING — failure path masked" in report
+    assert "masks_failure_path: true" in report
+    assert "attempt 1: monkeypatch" in report
+
+
 def test_report_warns_when_patch_modifies_assertion() -> None:
     summary = make_summary()
     summary["attempts"][1]["patch"] = (

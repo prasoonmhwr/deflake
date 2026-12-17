@@ -125,6 +125,8 @@ class IsolatedWorkspace:
                 "user.name=Deflake",
                 "-c",
                 "user.email=deflake@localhost",
+                "-c",
+                "commit.gpgsign=false",
                 "commit",
                 "-m",
                 message,

@@ -40,6 +40,33 @@ def test_collect_runs_prints_progress_in_order(tmp_path, monkeypatch) -> None:
     assert summary["speedup"] > 1
 
 
+def test_run_full_suite_scopes_target_and_labels_phase(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_subprocess_run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout="2 passed\n", stderr="")
+
+    monkeypatch.setattr(runner, "_docker_executable", lambda: "docker")
+    monkeypatch.setattr(runner, "_build_image", lambda *args, **kwargs: "image")
+    monkeypatch.setattr(runner.subprocess, "run", fake_subprocess_run)
+
+    result = runner.run_full_suite(
+        project_root=tmp_path,
+        output_dir=tmp_path / "suites",
+        target="demo",
+        label="baseline",
+        quiet=False,
+    )
+
+    assert commands[0][-1] == "demo"
+    assert result["scope"] == "demo"
+    assert result["label"] == "baseline"
+    assert "[baseline] full suite (demo) passed" in capsys.readouterr().err
+
+
 def test_parse_failed_tests_extracts_pytest_failures() -> None:
     output = (
         "FAILED demo/tests/test_flaky.py::test_counter - AssertionError\n"

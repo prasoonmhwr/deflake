@@ -6,17 +6,19 @@ an LLM to diagnose and patch a flaky test, verify the patch by repeating the
 test inside Docker, and generate a markdown repair report. A small local web
 dashboard shows live run counts and a flake-rate chart.
 
-The bundled demo app contains an intentionally unsafe counter and a simulated
-cache lookup that takes a blocking slow path on roughly 20% of calls. Its pytest
-suite contains two intentionally probabilistic failures:
+The bundled demo app contains an intentionally unsafe counter and a real
+in-memory cache whose compute function takes a blocking slow path on roughly
+20% of cache misses. Its pytest suite contains two intentionally probabilistic
+failures:
 
 - A threaded read-modify-write race, exposed on roughly 20% of runs.
-- A timing-dependent deadline assertion around the slow cache path, exposed on
-  roughly 20% of runs. The test itself has no randomness; it asserts a fixed
+- A timing-dependent deadline assertion around the cache compute path, exposed
+  on roughly 20% of runs. The test itself has no randomness; it asserts a fixed
   deadline.
 
-A deterministic demo behavior test also verifies that a cache miss returns the
-recomputed value (`<key>:recomputed`).
+A deterministic demo behavior test also verifies that a missed key returns the
+recomputed value (`<key>:recomputed`) and that the value is then held in the
+cache rather than recomputed.
 
 The failure rates are approximate and can vary with platform load and thread
 scheduling. These tests are teaching fixtures, not a model for production
@@ -140,17 +142,24 @@ each proposed patch.
    configured LLM and asks for a JSON response containing `diagnosis`,
    `fix_type`, `confidence`, and a unified diff `patch`. Patch mechanics are
    kept out of the diagnosis field. The prompt requires observable behavior to
-   be preserved and docstrings/comments to stay accurate.
+   be preserved, docstrings/comments to stay accurate, and legitimate
+   application requirements to be fixed in the application rather than masked
+   by stubbing, mocking, seeding, or monkeypatching.
 5. It validates and applies the patch inside the isolated workspace, recomputes
    hunk counts, tolerates shifted hunk positions, saves a backup, and commits
    the attempt to the fix branch in git mode.
-6. It runs the target test 200 times in Docker using about 8 parallel
+6. If a test-change patch adds monkeypatch/mock/patch/seed/freeze, Deflake sets
+   `masks_failure_path: true`, rejects the masked patch, retries once with that
+   feedback, and shows a strong warning in the report.
+7. It runs the target test 200 times in Docker using about 8 parallel
    containers, printing progress in run order. If the target still fails, it
    uses the new failing logs for the next attempt, up to 5 attempts.
-7. Once the target test passes, it runs the full test suite. Failures that were
-   not present in the baseline full suite are reported as regressions; a fix
-   with regressions counts as failed and triggers another attempt. The
-   full-suite result is included in the report.
+8. Once the target test passes, it runs the full test suite scoped to the
+   target project directory (for example `demo/`) and compares it against a
+   scoped baseline full-suite run. Console logs and report sections are labeled
+   `baseline` vs `after fix`. Failures not present in the baseline are
+   reported as regressions; a fix with regressions counts as failed and
+   triggers another attempt.
 
 The command prints a JSON summary containing `success`, `fixed`, `branch`,
 `failure_rate`, `initial_failure_rate`, `report_file`, `full_suite`, parallel
@@ -170,8 +179,11 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
   or final patch attempt, with a **Needs human review** warning for test changes
 - An **Assertion modified** warning if the patch changes an assert line or
   loosens a numeric threshold
+- A strong **WARNING — failure path masked** block if any attempt has
+  `masks_failure_path: true`
 - The unified diff that was applied
-- Full-suite result, failed tests, regressions, and the full-suite log path
+- Separate `baseline` and `after fix` full-suite results with their scope,
+  failed tests, regressions, and log paths
 - Before and after failure rates with failed/run counts (for example,
   `16.0% (8/50 failed)`)
 - An excerpt of the initial failing assertion
@@ -281,6 +293,32 @@ deflake dashboard [--host 127.0.0.1] [--port 8000] [--artifacts-dir .deflake]
 
 The dashboard also exposes `GET /api/state` for the current aggregate and
 session data and `GET /healthz` for a simple health check.
+
+## Open a pull request for a fix branch
+
+After `deflake fix` completes, push its branch and open a PR using the matching
+`report.md` as the PR body:
+
+```bash
+deflake pr deflake/<test-name>
+```
+
+The command finds the latest fix report associated with the branch under
+`.deflake/fixes/`, pushes the branch to `origin`, and runs:
+
+```bash
+gh pr create --head <branch> --title "deflake: fix <test>" \
+  --body-file .deflake/fixes/<fix-id>/report.md
+```
+
+Options:
+
+```text
+deflake pr <branch> [--base BASE] [--remote origin]
+```
+
+`gh` and `git` must be installed and authenticated; the remote branch is
+created with `git push --set-upstream origin <branch>`.
 
 ## Run the demo without Docker
 

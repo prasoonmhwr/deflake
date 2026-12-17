@@ -553,6 +553,8 @@ def run_full_suite(
     *,
     project_root: Path,
     output_dir: Path,
+    target: str | None = None,
+    label: str = "full suite",
     quiet: bool = False,
 ) -> dict[str, object]:
     project_root = project_root.resolve()
@@ -571,7 +573,7 @@ def run_full_suite(
         raise DeflakeError(f"cannot create output directory {artifact_dir}: {exc}") from exc
 
     log_file = artifact_dir / "full-suite.log"
-    command = _docker_run_command(docker, image_tag, project_root, None)
+    command = _docker_run_command(docker, image_tag, project_root, target)
     started = time.monotonic()
     completed = subprocess.run(
         command,
@@ -593,6 +595,7 @@ def run_full_suite(
 
     failed_tests = _parse_failed_tests(output)
     passed = completed.returncode == 0
+    scope = target or "."
     result: dict[str, object] = {
         "passed": passed,
         "exit_code": completed.returncode,
@@ -600,6 +603,8 @@ def run_full_suite(
         "log_file": str(log_file),
         "output_dir": str(artifact_dir),
         "duration_seconds": duration_seconds,
+        "scope": scope,
+        "label": label,
     }
     result_file = artifact_dir / "full-suite.json"
     result_file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -609,7 +614,7 @@ def run_full_suite(
         failed_summary = ", ".join(failed_tests) if failed_tests else f"exit {completed.returncode}"
         status = "passed" if passed else f"failed ({failed_summary})"
         print(
-            f"Full suite {status} in {duration_seconds:.2f}s",
+            f"[{label}] full suite ({scope}) {status} in {duration_seconds:.2f}s",
             file=sys.stderr,
             flush=True,
         )

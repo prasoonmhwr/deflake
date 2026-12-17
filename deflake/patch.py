@@ -217,7 +217,36 @@ def _apply_hunks(
     return result
 
 
+_MASKING_KEYWORD_RE = re.compile(
+    r"\b(?:monkeypatch|mock|mocker|patch|seed|freeze|freezegun|stub)\b",
+    re.IGNORECASE,
+)
 _THRESHOLD_RE = re.compile(r"([<>]=?|==|!=)\s*(-?(?:\d+\.\d+|\d+))")
+
+
+def patch_paths(patch_text: str) -> list[str]:
+    """Return the relative target paths declared by a unified diff."""
+    parsed_files = _parse_patch(patch_text)
+    paths: list[str] = []
+    for old_path, new_path, _hunks in parsed_files:
+        path = old_path if new_path == "/dev/null" else new_path
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def patch_adds_masking(patch_text: str) -> list[str]:
+    """Return masking-related keywords added by a patch."""
+    text = _strip_code_fence(patch_text).replace("\r\n", "\n").replace("\r", "\n")
+    terms: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(("+++ ", "--- ")) or not line.startswith("+"):
+            continue
+        for match in _MASKING_KEYWORD_RE.finditer(line[1:]):
+            term = match.group(0).lower()
+            if term not in terms:
+                terms.append(term)
+    return terms
 _NUMBER_RE = re.compile(r"-?(?:\d+\.\d+|\d+)")
 _THRESHOLD_WORD_RE = re.compile(
     r"\b(?:deadline|timeout|limit|threshold|budget|max_|min_|wait)\w*\b",

@@ -8,6 +8,7 @@ from pathlib import Path
 from deflake.dashboard import create_server
 from deflake.fixer import fix_test
 from deflake.llm import load_llm_config
+from deflake.pr import open_pull_request
 from deflake.runner import DeflakeError, collect_runs, resolve_project_root, resolve_target
 
 
@@ -143,6 +144,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory containing run and fix artifacts (default: .deflake).",
     )
     dashboard_parser.set_defaults(func=command_dashboard)
+
+    pr_parser = subparsers.add_parser(
+        "pr",
+        help="Push a fix branch and open a PR with report.md as the body.",
+    )
+    pr_parser.add_argument(
+        "branch",
+        help="Fix branch name to push and open a PR for (for example deflake/my-test).",
+    )
+    pr_parser.add_argument(
+        "--base",
+        help="Base branch for the pull request (optional).",
+    )
+    pr_parser.add_argument(
+        "--remote",
+        default="origin",
+        help="Git remote to push to (default: origin).",
+    )
+    pr_parser.set_defaults(func=command_pr)
     return parser
 
 
@@ -233,6 +253,16 @@ def command_dashboard(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
+    return 0
+
+
+def command_pr(args: argparse.Namespace) -> int:
+    summary = open_pull_request(
+        args.branch,
+        base=args.base,
+        remote=args.remote,
+    )
+    print(json.dumps(summary, indent=2))
     return 0
 
 

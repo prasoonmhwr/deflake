@@ -13,7 +13,13 @@ from pathlib import Path
 
 from deflake.isolation import create_isolated_workspace
 from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_result
-from deflake.patch import PatchError, apply_patch, patch_modifies_assertion
+from deflake.patch import (
+    PatchError,
+    apply_patch,
+    patch_adds_masking,
+    patch_modifies_assertion,
+    patch_paths,
+)
 from deflake.report import write_fix_report
 from deflake.runner import (
     IGNORED_DIRS,
@@ -54,6 +60,7 @@ Guardrails:
 - Prefer fixing the application code. Only change a test when the test itself is wrong, and explain why.
 - You must not weaken assertions, shrink inputs or randomness to fit a threshold, add retries or sleeps to hide failures, or skip or delete tests.
 - Preserve observable behavior. Do not remove work, discard results, or change return values to meet a threshold. Update docstrings and comments that your fix makes false.
+- Before choosing test change, state the requirement the test checks and whether the application violates it. If the application violates a legitimate requirement, you must change the application. Stubbing, mocking, seeding or monkeypatching away the code path that fails is not a fix.
 """
 
 
@@ -446,6 +453,19 @@ def build_user_prompt(
             error = attempt.get("error")
             if error:
                 lines.append(f"Patch/application error: {error}")
+            if attempt.get("masks_failure_path"):
+                mask_terms = attempt.get("mask_terms")
+                terms_text = (
+                    ", ".join(str(item) for item in mask_terms)
+                    if isinstance(mask_terms, list) and mask_terms
+                    else "monkeypatch/mock/patch/seed/freeze"
+                )
+                lines.append(
+                    "masks_failure_path: true — the test-change patch added "
+                    f"{terms_text} to mask the failing code path. Retry without "
+                    "stubbing, mocking, seeding, freezing, or monkeypatching away "
+                    "the code path that fails."
+                )
             patch = attempt.get("patch")
             if isinstance(patch, str) and patch.strip():
                 lines.append("Patch proposed:")
@@ -508,40 +528,71 @@ def _logs_from_file(path_value: object) -> list[tuple[str, str]]:
     return [(str(path), _truncate(content, MAX_LOG_CHARS))]
 
 
+def resolve_full_suite_scope(project_root: Path, target: str) -> tuple[str | None, str]:
+    project_root = project_root.resolve()
+    target_part = target.split("::", 1)[0]
+    target_path = (project_root / target_part).resolve()
+    try:
+        target_path.relative_to(project_root)
+    except ValueError:
+        target_path = project_root
+
+    if target_path.is_file():
+        start = target_path.parent
+    elif target_path.is_dir():
+        start = target_path
+    else:
+        start = project_root
+
+    scope = start
+    cursor = start
+    while True:
+        if cursor != project_root and cursor.name.lower() in ("test", "tests"):
+            scope = cursor.parent
+            break
+        if cursor == project_root or cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+
+    if scope == project_root:
+        return None, "."
+    relative = scope.relative_to(project_root).as_posix()
+    return relative, relative.rstrip("/") + "/"
+
+
 def _full_suite_with_regressions(
     *,
     work_root: Path,
-    original_project_root: Path,
     attempt_dir: Path,
-    baseline_dir: Path,
+    suite_target: str | None,
+    baseline: dict[str, object] | None,
     quiet: bool,
 ) -> dict[str, object]:
     full_suite = run_full_suite(
         project_root=work_root,
         output_dir=attempt_dir / "full-suite",
+        target=suite_target,
+        label="after fix",
         quiet=quiet,
     )
     regressions: list[str] = []
+    baseline_failed = {
+        str(item)
+        for item in (baseline.get("failed_tests", []) if baseline else [])  # type: ignore[union-attr]
+    }
     if not full_suite.get("passed"):
-        baseline = run_full_suite(
-            project_root=original_project_root,
-            output_dir=baseline_dir,
-            quiet=quiet,
-        )
         post_failed = {
             str(item) for item in full_suite.get("failed_tests", [])  # type: ignore[union-attr]
-        }
-        baseline_failed = {
-            str(item) for item in baseline.get("failed_tests", [])  # type: ignore[union-attr]
         }
         if post_failed:
             regressions = sorted(post_failed - baseline_failed)
         else:
             regressions = ["<full suite failed to run>"]
-        full_suite["baseline_passed"] = baseline.get("passed")
-        full_suite["baseline_exit_code"] = baseline.get("exit_code")
-        full_suite["baseline_failed_tests"] = sorted(baseline_failed)
-        full_suite["baseline_log_file"] = baseline.get("log_file")
+    full_suite["baseline_passed"] = baseline.get("passed") if baseline else None
+    full_suite["baseline_exit_code"] = baseline.get("exit_code") if baseline else None
+    full_suite["baseline_failed_tests"] = sorted(baseline_failed)
+    full_suite["baseline_log_file"] = baseline.get("log_file") if baseline else None
+    full_suite["baseline_scope"] = baseline.get("scope") if baseline else None
     full_suite["regressions"] = regressions
     return full_suite
 
@@ -617,8 +668,11 @@ def fix_test(
         "fix_type": None,
         "branch": None,
         "isolation": None,
+        "suite_scope": None,
+        "baseline_full_suite": None,
         "full_suite": None,
         "regressions": [],
+        "masks_failure_path": False,
         "logs_source": str(logs_path) if logs_path is not None else "initial_run",
         "output_dir": str(fix_dir),
         "summary_file": str(summary_path),
@@ -729,6 +783,16 @@ def fix_test(
     work_root = workspace.root
     summary["branch"] = workspace.branch
     summary["isolation"] = workspace.mode
+    suite_target, suite_scope = resolve_full_suite_scope(project_root, target)
+    summary["suite_scope"] = suite_scope
+    baseline_full_suite = run_full_suite(
+        project_root=project_root,
+        output_dir=fix_dir / "baseline-full-suite",
+        target=suite_target,
+        label="baseline",
+        quiet=quiet,
+    )
+    summary["baseline_full_suite"] = baseline_full_suite
     persist_summary()
 
     if not quiet:
@@ -740,7 +804,11 @@ def fix_test(
         )
 
     try:
-        for attempt_number in range(1, max_attempts + 1):
+        attempt_limit = max_attempts
+        mask_retry_granted = False
+        attempt_number = 0
+        while attempt_number < attempt_limit:
+            attempt_number += 1
             attempt_started = time.monotonic()
             attempt_dir = fix_dir / f"attempt-{attempt_number:02d}"
             try:
@@ -756,6 +824,8 @@ def fix_test(
                 "fix_type_source": None,
                 "confidence": None,
                 "assertion_modified": False,
+                "masks_failure_path": False,
+                "mask_terms": [],
                 "patch": None,
                 "changed_files": [],
                 "error": None,
@@ -840,6 +910,40 @@ def fix_test(
                 patch_file.write_text(patch_text + "\n", encoding="utf-8")
                 attempt_record["patch_file"] = str(patch_file)
 
+                planned_files = patch_paths(patch_text)
+                final_fix_type = model_fix_type
+                fix_type_source = "model" if model_fix_type is not None else None
+                if planned_files and all(is_test_file(path) for path in planned_files):
+                    if model_fix_type != TEST_CHANGE:
+                        fix_type_source = "patch_inspection"
+                    final_fix_type = TEST_CHANGE
+                elif final_fix_type is None and planned_files:
+                    final_fix_type = APP_FIX
+                    fix_type_source = "inferred"
+                attempt_record["fix_type"] = final_fix_type
+                attempt_record["fix_type_source"] = fix_type_source
+
+                mask_terms = (
+                    patch_adds_masking(patch_text)
+                    if final_fix_type == TEST_CHANGE
+                    else []
+                )
+                attempt_record["masks_failure_path"] = bool(mask_terms)
+                attempt_record["mask_terms"] = mask_terms
+                if mask_terms:
+                    attempt_record["changed_files"] = planned_files
+                    summary["masks_failure_path"] = True
+                    if not mask_retry_granted:
+                        mask_retry_granted = True
+                        attempt_limit = max(attempt_limit, attempt_number + 1)
+                    raise PatchError(
+                        "masks_failure_path: test-change patch adds "
+                        + ", ".join(mask_terms)
+                        + " to mask the failing code path; retry without "
+                        "stubbing, mocking, seeding, freezing, or monkeypatching "
+                        "away the failure path."
+                    )
+
                 changed_files = apply_patch(
                     patch_text,
                     work_root,
@@ -847,18 +951,6 @@ def fix_test(
                 )
                 attempt_record["changed_files"] = changed_files
                 attempt_record["assertion_modified"] = patch_modifies_assertion(patch_text)
-
-                final_fix_type = model_fix_type
-                fix_type_source = "model" if model_fix_type is not None else None
-                if changed_files and all(is_test_file(path) for path in changed_files):
-                    if model_fix_type != TEST_CHANGE:
-                        fix_type_source = "patch_inspection"
-                    final_fix_type = TEST_CHANGE
-                elif final_fix_type is None and changed_files:
-                    final_fix_type = APP_FIX
-                    fix_type_source = "inferred"
-                attempt_record["fix_type"] = final_fix_type
-                attempt_record["fix_type_source"] = fix_type_source
 
                 commit_line = " ".join((diagnosis or target).split())[:120]
                 attempt_record["commit"] = workspace.commit(
@@ -939,9 +1031,9 @@ def fix_test(
                     )
                 full_suite = _full_suite_with_regressions(
                     work_root=work_root,
-                    original_project_root=project_root,
                     attempt_dir=attempt_dir,
-                    baseline_dir=fix_dir / "baseline-full-suite",
+                    suite_target=suite_target,
+                    baseline=summary.get("baseline_full_suite"),  # type: ignore[arg-type]
                     quiet=quiet,
                 )
                 attempt_record["full_suite"] = full_suite
