@@ -26,6 +26,7 @@ STRESS_SCRIPT = (
     '"$@"; status=$?; '
     'kill "$stress_pid" 2>/dev/null; wait "$stress_pid" 2>/dev/null; exit "$status"'
 )
+REPRODUCIBLE_THRESHOLD = 0.05
 
 
 def resolve_scan_target(project_root: Path, source_path: Path) -> str | None:
@@ -127,9 +128,81 @@ def _assertion_excerpt_from_text(text: str) -> str:
         if block:
             return " ".join(block)
     for line in lines:
-        if "assert " in line or "Error" in line:
+        if (
+            "assert " in line
+            or "Error" in line
+            or "command not found" in line
+            or "No such file or directory" in line
+        ):
             return line.strip()
     return ""
+
+
+_ENV_MODULE_RE = re.compile(
+    r"(?:ModuleNotFoundError|ImportError):\s*No module named\s+['\"]?([^'\"\s]+)"
+)
+_ENV_FILE_NOT_FOUND_RE = re.compile(
+    r"No such file or directory:\s*['\"]?([^'\"\n]+)"
+)
+_ENV_COMMAND_NOT_FOUND_RE = re.compile(
+    r"(?:^|[\s:])(?:sh|bash|zsh|dash)?(?::\s*\d+)?:?\s*([\w.+-]+):\s*(?:command )?not found",
+    re.IGNORECASE,
+)
+_ENV_NETWORK_RE = re.compile(
+    r"Connection(?:Error|RefusedError|ResetError|AbortedError)|"
+    r"URLError|gaierror|Name or service not known|"
+    r"Temporary failure in name resolution|Network is unreachable|"
+    r"Max retries exceeded|NewConnectionError|"
+    r"(?:Read|Connect)Timeout|Read timed out|"
+    r"requests\.exceptions\.(?:ConnectionError|Timeout|ConnectTimeout)|"
+    r"httpx\.(?:ConnectError|ConnectTimeout|NetworkError)|"
+    r"socket\.timeout",
+    re.IGNORECASE,
+)
+
+
+def _clean_missing_label(value: str) -> str:
+    label = value.strip().strip("'\"")
+    label = label.rstrip(".,:;)")
+    if "/" in label or "\\" in label:
+        label = re.split(r"[/\\]", label)[-1]
+    return label or "executable"
+
+
+def classify_environment_error(excerpt: str) -> tuple[bool, str | None]:
+    """Return whether a failure excerpt looks like an environment error."""
+    if not excerpt:
+        return False, None
+    module_match = _ENV_MODULE_RE.search(excerpt)
+    if module_match:
+        return True, _clean_missing_label(module_match.group(1))
+    file_match = _ENV_FILE_NOT_FOUND_RE.search(excerpt)
+    if file_match:
+        return True, _clean_missing_label(file_match.group(1))
+    if "No such file or directory" in excerpt:
+        return True, "executable"
+    if "command not found" in excerpt.lower() or re.search(
+        r"(?:^|[\s:])(?:/[\w./-]*)?(?:sh|bash|zsh|dash)(?::\s*\d+)?:\s*([\w.+-]+):\s*not found",
+        excerpt,
+        re.IGNORECASE,
+    ):
+        command_match = _ENV_COMMAND_NOT_FOUND_RE.search(excerpt)
+        if command_match:
+            label = _clean_missing_label(command_match.group(1))
+            if label.lower() not in {"sh", "bash", "zsh", "dash", "command"}:
+                return True, label
+        shell_match = re.search(
+            r"(?:sh|bash|zsh|dash)(?::\s*\d+)?:\s*([\w.+-]+):\s*not found",
+            excerpt,
+            re.IGNORECASE,
+        )
+        if shell_match:
+            return True, _clean_missing_label(shell_match.group(1))
+        return True, "executable"
+    network_match = _ENV_NETWORK_RE.search(excerpt)
+    if network_match:
+        return True, "network"
+    return False, None
 
 
 def _extract_test_failure_excerpt(output: str, test_id: str) -> str:
@@ -181,6 +254,7 @@ def scan_suite(
     output_dir: Path | None = None,
     quiet: bool = False,
     max_workers: int = DEFAULT_SCAN_WORKERS,
+    setup_command: str | None = None,
 ) -> dict[str, object]:
     if runs < 1:
         raise DeflakeError("runs must be at least 1")
@@ -191,7 +265,9 @@ def scan_suite(
     output_dir = output_dir.expanduser().resolve()
 
     docker = _docker_executable()
-    image_tag = _build_image(docker, project_root, quiet=quiet)
+    image_tag = _build_image(
+        docker, project_root, quiet=quiet, setup_command=setup_command
+    )
 
     scan_id = (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -236,6 +312,7 @@ def scan_suite(
     run_records: list[dict[str, object]] = []
     excerpt_by_run: dict[int, dict[str, str]] = {}
     test_stats: dict[str, dict[str, object]] = {}
+    env_stats: dict[str, dict[str, object]] = {}
     executor = ThreadPoolExecutor(max_workers=workers)
     futures = {
         executor.submit(execute, run_number, seeds[run_number - 1]): run_number
@@ -300,31 +377,64 @@ def scan_suite(
                     "runs": runs,
                     "first_failure_excerpt": "",
                     "failed_in_runs": [],
+                    "environment_failures": 0,
+                    "missing": [],
                 },
             )
+            excerpt = excerpt_by_run.get(run_number, {}).get(test_id, "test failed")
+            is_env_error, missing = classify_environment_error(str(excerpt))
             stats["failures"] = int(stats["failures"]) + 1
+            if is_env_error:
+                stats["environment_failures"] = (
+                    int(stats["environment_failures"]) + 1
+                )
+                missing_labels = stats["missing"]
+                assert isinstance(missing_labels, list)
+                if missing and missing not in missing_labels:
+                    missing_labels.append(missing)
             failed_in_runs = stats["failed_in_runs"]
             assert isinstance(failed_in_runs, list)
             failed_in_runs.append(run_number)
             if not stats["first_failure_excerpt"]:
-                stats["first_failure_excerpt"] = excerpt_by_run.get(
-                    run_number, {}
-                ).get(test_id, "test failed")
+                stats["first_failure_excerpt"] = excerpt
 
     ranked: list[dict[str, object]] = []
+    environment_errors: list[dict[str, object]] = []
     for stats in test_stats.values():
         failures = int(stats["failures"])
+        environment_failures = int(stats.get("environment_failures", 0))
+        missing_labels = stats.get("missing")
+        if not isinstance(missing_labels, list):
+            missing_labels = []
+        if failures > 0 and environment_failures == failures:
+            environment_errors.append(
+                {
+                    "test": stats["test"],
+                    "test_id": stats["test"],
+                    "failures": failures,
+                    "runs": runs,
+                    "status": "environment error",
+                    "missing": list(missing_labels),
+                    "first_failure_excerpt": stats["first_failure_excerpt"],
+                    "failed_in_runs": sorted(stats["failed_in_runs"]),  # type: ignore[arg-type]
+                }
+            )
+            continue
+        failure_rate = failures / runs
         status = "consistently broken" if failures == runs else "flaky"
+        reproducible = failure_rate >= REPRODUCIBLE_THRESHOLD
         ranked.append(
             {
                 "test": stats["test"],
                 "test_id": stats["test"],
                 "failures": failures,
                 "runs": runs,
-                "failure_rate": round(failures / runs, 6),
-                "failure_percentage": round((failures / runs) * 100, 2),
+                "failure_rate": round(failure_rate, 6),
+                "failure_percentage": round(failure_rate * 100, 2),
                 "status": status,
                 "flaky": failures < runs,
+                "reproducible": reproducible,
+                "reproducible_enough": reproducible,
                 "first_failure_excerpt": stats["first_failure_excerpt"],
                 "failed_in_runs": sorted(stats["failed_in_runs"]),  # type: ignore[arg-type]
             }
@@ -336,7 +446,29 @@ def scan_suite(
             str(item["test"]),
         )
     )
+    environment_errors.sort(key=lambda item: str(item["test"]))
+    missing_summary = sorted(
+        {
+            str(label)
+            for item in environment_errors
+            for label in item.get("missing", [])  # type: ignore[union-attr]
+            if label
+        }
+    )
+    environment_summary = ""
+    if environment_errors:
+        count = len(environment_errors)
+        noun = "test" if count == 1 else "tests"
+        detail = ", ".join(missing_summary) if missing_summary else "unknown"
+        environment_summary = (
+            f"{count} {noun} excluded: environment errors (missing: {detail})"
+        )
 
+    total_run_seconds = round(
+        sum(float(record.get("duration_seconds", 0.0)) for record in run_records), 4
+    )
+    wall_seconds = round(time.monotonic() - started_at, 4)
+    speedup = round(total_run_seconds / wall_seconds, 2) if wall_seconds > 0 else 0.0
     summary: dict[str, object] = {
         "path": path_arg,
         "project_root": str(project_root),
@@ -345,54 +477,118 @@ def scan_suite(
         "stress": stress,
         "workers": workers,
         "seeds": seeds,
-        "wall_seconds": round(time.monotonic() - started_at, 4),
+        "wall_seconds": wall_seconds,
+        "total_wall_seconds": wall_seconds,
+        "sum_run_seconds": total_run_seconds,
+        "speedup": speedup,
+        "parallel_speedup": speedup,
+        "environment_errors": environment_errors,
+        "environment_summary": environment_summary,
+        "reproducible_threshold": REPRODUCIBLE_THRESHOLD,
+        "setup_command": setup_command,
         "output_dir": str(scan_dir),
         "scan_file": str(scan_file),
         "tests": ranked,
         "run_records": run_records,
     }
     _write_scan_json(scan_file, summary)
+    if environment_summary and not quiet:
+        print(environment_summary, file=sys.stderr, flush=True)
     if not quiet:
         print(f"Saved scan results to {scan_file}", file=sys.stderr)
     return summary
 
 
+def _render_scan_footer(summary: dict[str, object]) -> str:
+    wall = summary.get("wall_seconds", 0)
+    total = summary.get("sum_run_seconds", 0)
+    speedup = summary.get("speedup", summary.get("parallel_speedup", 0))
+    seeds = summary.get("seeds", [])
+    if isinstance(seeds, list):
+        seeds_text = ", ".join(str(seed) for seed in seeds)
+    else:
+        seeds_text = str(seeds)
+    stress = "on (busy-loop CPU stress)" if summary.get("stress") else "off"
+    return (
+        f"Total wall time: {float(wall):.2f}s "
+        f"(sum of runs: {float(total):.2f}s, parallel speedup: {float(speedup):.2f}x)\n"
+        f"Seeds: {seeds_text}\n"
+        f"Stress: {stress}"
+    )
+
+
 def render_scan_table(summary: dict[str, object]) -> str:
     tests = summary.get("tests")
     runs = summary.get("runs", 0)
+    environment_errors = summary.get("environment_errors")
+    if not isinstance(environment_errors, list):
+        environment_errors = []
+    blocks: list[str] = []
     if not isinstance(tests, list) or not tests:
-        return f"No test failures observed across {runs} run(s)."
-    rows: list[list[str]] = []
-    for test in tests:
-        if not isinstance(test, dict):
-            continue
-        excerpt = " ".join(str(test.get("first_failure_excerpt", "")).split())
-        if len(excerpt) > 120:
-            excerpt = excerpt[:117].rstrip() + "..."
-        excerpt = excerpt.replace("|", "\\|")
-        rows.append(
-            [
-                str(test.get("test", "")),
-                f"{test.get('failures', 0)}/{test.get('runs', runs)}",
-                str(test.get("status", "flaky")),
-                excerpt,
-            ]
-        )
-    headers = ["Test ID", "Failures/Runs", "Status", "First failure excerpt"]
-    widths = [
-        max(len(headers[column]), *(len(row[column]) for row in rows))
-        for column in range(len(headers))
-    ]
-    lines = [
-        " | ".join(headers[column].ljust(widths[column]) for column in range(len(headers))),
-        "-+-".join("-" * width for width in widths),
-    ]
-    for row in rows:
-        cells = []
-        for column, value in enumerate(row):
-            if column == len(row) - 1:
+        blocks.append(f"No test failures observed across {runs} run(s).")
+    else:
+        rows: list[list[str]] = []
+        for test in tests:
+            if not isinstance(test, dict):
+                continue
+            excerpt = " ".join(str(test.get("first_failure_excerpt", "")).split())
+            if len(excerpt) > 120:
+                excerpt = excerpt[:117].rstrip() + "..."
+            excerpt = excerpt.replace("|", "\\|")
+            reproducible = test.get(
+                "reproducible", test.get("reproducible_enough", False)
+            )
+            rows.append(
+                [
+                    str(test.get("test", "")),
+                    f"{test.get('failures', 0)}/{test.get('runs', runs)}",
+                    str(test.get("status", "flaky")),
+                    "yes" if reproducible else "no",
+                    excerpt,
+                ]
+            )
+        headers = [
+            "Test ID",
+            "Failures/Runs",
+            "Status",
+            "Reproducible",
+            "First failure excerpt",
+        ]
+        widths = [
+            max(len(headers[column]), *(len(row[column]) for row in rows))
+            for column in range(len(headers))
+        ]
+        lines = [
+            " | ".join(
+                headers[column].ljust(widths[column])
+                for column in range(len(headers))
+            ),
+            "-+-".join("-" * width for width in widths),
+        ]
+        for row in rows:
+            cells = []
+            for column, value in enumerate(row):
                 cells.append(value.ljust(widths[column]))
-            else:
-                cells.append(value.ljust(widths[column]))
-        lines.append(" | ".join(cells))
-    return "\n".join(lines)
+            lines.append(" | ".join(cells))
+        blocks.append("\n".join(lines))
+
+    if environment_errors:
+        env_lines = ["Environment errors (excluded from flaky/consistently broken):"]
+        for item in environment_errors:
+            if not isinstance(item, dict):
+                continue
+            excerpt = " ".join(str(item.get("first_failure_excerpt", "")).split())
+            if len(excerpt) > 120:
+                excerpt = excerpt[:117].rstrip() + "..."
+            env_lines.append(
+                f"  {item.get('test', '')} "
+                f"({item.get('failures', 0)}/{item.get('runs', runs)} failed): "
+                f"{excerpt}"
+            )
+        blocks.append("\n".join(env_lines))
+
+    summary_line = summary.get("environment_summary")
+    if isinstance(summary_line, str) and summary_line:
+        blocks.append(summary_line)
+    blocks.append(_render_scan_footer(summary))
+    return "\n\n".join(blocks)

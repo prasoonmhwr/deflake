@@ -104,3 +104,75 @@ def test_parse_failed_tests_extracts_pytest_failures() -> None:
         "demo/tests/test_flaky.py::test_timing",
         "demo/tests/test_app.py",
     ]
+
+
+def test_build_image_installs_git_and_default_project_dependencies(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project = tmp_path / "project"
+    (project / "pkg").mkdir(parents=True)
+    (project / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (project / "requirements.txt").write_text("pytest>=8\n", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    def fake_run(command, **kwargs):
+        if command[:2] == ["docker", "image"]:
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        if command[:2] == ["docker", "build"]:
+            context = runner.Path(command[-1])
+            captured["dockerfile"] = (context / "Dockerfile").read_text(
+                encoding="utf-8"
+            )
+            captured["has_mod"] = (context / "pkg" / "mod.py").is_file()
+            captured["command"] = command
+            return SimpleNamespace(returncode=0, stdout="built\n", stderr="")
+        raise AssertionError(command)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    image = runner._build_image("docker", project, quiet=True)
+    assert image.startswith("deflake-pytest:")
+    dockerfile = str(captured["dockerfile"])
+    assert "git" in dockerfile
+    assert "apt-get install" in dockerfile
+    assert "COPY . /workspace" in dockerfile
+    assert "python -m pip install --no-cache-dir -e ." in dockerfile
+    assert (
+        "python -m pip install --no-cache-dir -r requirements.txt" in dockerfile
+    )
+    assert captured["has_mod"] is True
+    notice = capsys.readouterr().err
+    assert "Notice:" in notice
+    assert "pyproject.toml" in notice
+    assert "requirements.txt" in notice
+
+
+def test_build_image_uses_custom_setup_command(tmp_path, monkeypatch, capsys) -> None:
+    project = tmp_path / "project"
+    (project / "pkg").mkdir(parents=True)
+    (project / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    def fake_run(command, **kwargs):
+        if command[:2] == ["docker", "image"]:
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        if command[:2] == ["docker", "build"]:
+            context = runner.Path(command[-1])
+            captured["dockerfile"] = (context / "Dockerfile").read_text(
+                encoding="utf-8"
+            )
+            captured["has_mod"] = (context / "pkg" / "mod.py").is_file()
+            return SimpleNamespace(returncode=0, stdout="built\n", stderr="")
+        raise AssertionError(command)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    runner._build_image(
+        "docker",
+        project,
+        quiet=True,
+        setup_command="pip install -e '.[test]'",
+    )
+    dockerfile = str(captured["dockerfile"])
+    assert "RUN pip install -e '.[test]'" in dockerfile
+    assert captured["has_mod"] is True
+    assert "Notice:" not in capsys.readouterr().err

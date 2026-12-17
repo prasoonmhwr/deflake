@@ -633,6 +633,10 @@ def resolve_full_suite_scope(project_root: Path, target: str) -> tuple[str | Non
     return relative, relative.rstrip("/") + "/"
 
 
+def _setup_kwargs(setup_command: str | None) -> dict[str, object]:
+    return {"setup_command": setup_command} if setup_command is not None else {}
+
+
 def classify_failed_tests(
     project_root: Path,
     failed_tests: list[object],
@@ -641,6 +645,7 @@ def classify_failed_tests(
     label: str,
     repeats: int = 5,
     quiet: bool = False,
+    setup_command: str | None = None,
 ) -> dict[str, dict[str, object]]:
     classifications: dict[str, dict[str, object]] = {}
     for index, raw_target in enumerate(failed_tests, start=1):
@@ -654,6 +659,7 @@ def classify_failed_tests(
             runs=repeats,
             output_dir=output_dir / f"{index:02d}-{slug or 'test'}",
             quiet=quiet,
+            **_setup_kwargs(setup_command),
         )
         passed_count = int(result.get("passed", 0))
         failed_count = int(result.get("failed", 0))
@@ -707,6 +713,7 @@ def _full_suite_with_regressions(
     suite_target: str | None,
     baseline: dict[str, object] | None,
     quiet: bool,
+    setup_command: str | None = None,
 ) -> dict[str, object]:
     full_suite = run_full_suite(
         project_root=work_root,
@@ -714,6 +721,7 @@ def _full_suite_with_regressions(
         target=suite_target,
         label="after fix",
         quiet=quiet,
+        **_setup_kwargs(setup_command),
     )
     regressions: list[str] = []
     baseline_failed = {
@@ -730,6 +738,7 @@ def _full_suite_with_regressions(
             output_dir=attempt_dir / "full-suite-classification",
             label="after fix",
             quiet=quiet,
+            **_setup_kwargs(setup_command),
         )
         full_suite["classifications"] = classifications
         for test_name in post_failed:
@@ -741,6 +750,7 @@ def _full_suite_with_regressions(
                     output_dir=attempt_dir / "baseline-flaky-classification",
                     label="baseline",
                     quiet=quiet,
+                    **_setup_kwargs(setup_command),
                 )
                 baseline_info = baseline_flaky.get(test_name)
                 if isinstance(baseline_info, dict):
@@ -810,6 +820,7 @@ def _run_original_code_check(
     path_arg: str,
     test_arg: str,
     quiet: bool,
+    setup_command: str | None = None,
 ) -> dict[str, object] | None:
     test_files = [path for path in changed_files if is_test_file(path)]
     if not test_files:
@@ -833,6 +844,7 @@ def _run_original_code_check(
             runs=5,
             output_dir=attempt_dir / "original-code-check",
             quiet=quiet,
+            **_setup_kwargs(setup_command),
         )
         runs = int(result.get("runs", 5))
         failed = int(result.get("failed", 0))
@@ -895,6 +907,7 @@ def fix_test(
     output_dir: Path,
     llm_config: LLMConfig,
     quiet: bool = False,
+    setup_command: str | None = None,
 ) -> dict[str, object]:
     project_root = project_root.resolve()
     fix_started = time.monotonic()
@@ -1035,6 +1048,7 @@ def fix_test(
             output_dir=fix_dir / "initial",
             quiet=quiet,
             progress=initial_progress,
+            **_setup_kwargs(setup_command),
         )
         initial_rate = initial_summary["failure_rate"]
         summary["initial_failure_rate"] = initial_rate
@@ -1107,6 +1121,7 @@ def fix_test(
         target=suite_target,
         label="baseline",
         quiet=quiet,
+        **_setup_kwargs(setup_command),
     )
     baseline_failed = baseline_full_suite.get("failed_tests")
     if isinstance(baseline_failed, list) and baseline_failed:
@@ -1116,6 +1131,7 @@ def fix_test(
             output_dir=fix_dir / "baseline-full-suite-classification",
             label="baseline",
             quiet=quiet,
+            **_setup_kwargs(setup_command),
         )
     else:
         baseline_full_suite["classifications"] = {}
@@ -1388,6 +1404,7 @@ def fix_test(
                         path_arg=path_arg,
                         test_arg=test_arg,
                         quiet=quiet,
+                        **_setup_kwargs(setup_command),
                     )
                     if original_check is not None:
                         attempt_record["original_code_check"] = original_check
@@ -1451,6 +1468,7 @@ def fix_test(
                 quiet=quiet,
                 progress=verification_progress,
                 stop_on_failure=True,
+                **_setup_kwargs(setup_command),
             )
             verification_record = _verification_record(verification)
             attempt_record["verification"] = verification_record
@@ -1479,6 +1497,7 @@ def fix_test(
                     suite_target=suite_target,
                     baseline=summary.get("baseline_full_suite"),  # type: ignore[arg-type]
                     quiet=quiet,
+                    **_setup_kwargs(setup_command),
                 )
                 attempt_record["full_suite"] = full_suite
                 summary["full_suite"] = full_suite

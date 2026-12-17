@@ -65,6 +65,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not print progress to stderr.",
     )
+    run_parser.add_argument(
+        "--setup",
+        help=(
+            "Command to run once while building the Docker image "
+            '(for example "pip install -e .[test]").'
+        ),
+    )
     run_parser.set_defaults(func=command_run)
 
     fix_parser = subparsers.add_parser(
@@ -121,6 +128,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--quiet",
         action="store_true",
         help="Do not print progress to stderr.",
+    )
+    fix_parser.add_argument(
+        "--setup",
+        help=(
+            "Command to run once while building the Docker image "
+            '(for example "pip install -e .[test]").'
+        ),
     )
     fix_parser.set_defaults(func=command_fix)
 
@@ -187,6 +201,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory where scan artifacts are written (default: .deflake/scans).",
     )
     scan_parser.add_argument(
+        "--setup",
+        help=(
+            "Command to run once while building the Docker image "
+            '(for example "pip install -e .[test]").'
+        ),
+    )
+    scan_parser.add_argument(
         "--quiet",
         action="store_true",
         help="Do not print progress to stderr.",
@@ -226,6 +247,7 @@ def command_run(args: argparse.Namespace) -> int:
         output_dir=Path(args.output_dir).expanduser().resolve(),
         quiet=args.quiet,
         progress=progress,
+        setup_command=args.setup,
     )
     print(json.dumps(summary, indent=2))
     return 0
@@ -259,6 +281,7 @@ def command_fix(args: argparse.Namespace) -> int:
         output_dir=Path(args.output_dir).expanduser().resolve(),
         llm_config=llm_config,
         quiet=args.quiet,
+        setup_command=args.setup,
     )
     print(json.dumps(summary, indent=2))
     return 0 if summary.get("success") else 1
@@ -309,6 +332,7 @@ def command_scan(args: argparse.Namespace) -> int:
         stress=args.stress,
         output_dir=Path(args.output_dir).expanduser().resolve(),
         quiet=args.quiet,
+        setup_command=args.setup,
     )
     print(render_scan_table(summary))
     return 0

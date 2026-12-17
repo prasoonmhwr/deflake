@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -267,30 +268,103 @@ def _container_requirements(contents: bytes) -> bytes:
     return ("\n".join(kept) + "\n").encode("utf-8")
 
 
+def _build_context_ignore(_directory: str, names: list[str]) -> set[str]:
+    ignored = {
+        ".git",
+        ".deflake",
+        ".pytest_cache",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".venv",
+        "venv",
+    }
+    return {
+        name
+        for name in names
+        if name in ignored or name.endswith(".egg-info") or name.endswith(".pyc")
+    }
+
+
+def _default_project_setup(project_root: Path) -> tuple[str | None, list[str]]:
+    dependency_files: list[str] = []
+    if (project_root / "pyproject.toml").is_file():
+        dependency_files.append("pyproject.toml")
+    if (project_root / "setup.py").is_file():
+        dependency_files.append("setup.py")
+    requirement_files = sorted(project_root.glob("requirements*.txt"))
+    dependency_files.extend(path.name for path in requirement_files)
+    if not dependency_files:
+        return None, []
+
+    commands: list[str] = []
+    if "pyproject.toml" in dependency_files or "setup.py" in dependency_files:
+        commands.append(
+            "python -m pip install --no-cache-dir -e ."
+        )
+    for requirement_file in requirement_files:
+        commands.append(
+            "python -m pip install --no-cache-dir -r "
+            + shlex.quote(requirement_file.name)
+        )
+    return " && ".join(commands), dependency_files
+
+
+def _dependency_metadata_bytes(project_root: Path) -> bytes:
+    chunks: list[bytes] = []
+    patterns = ("pyproject.toml", "setup.py", "setup.cfg", "requirements*.txt")
+    seen: set[Path] = set()
+    for pattern in patterns:
+        for path in sorted(project_root.glob(pattern)):
+            if path in seen or not path.is_file():
+                continue
+            seen.add(path)
+            try:
+                chunks.append(path.name.encode("utf-8") + b"\0" + path.read_bytes())
+            except OSError:
+                continue
+    return b"\0".join(chunks)
+
+
 def _build_image(
     docker: str,
     project_root: Path,
     *,
     quiet: bool,
+    setup_command: str | None = None,
 ) -> str:
+    project_root = project_root.resolve()
     base_image = f"python:{sys.version_info.major}.{sys.version_info.minor}-slim"
-    requirements_path = project_root / "requirements.txt"
-    requirements_bytes = (
-        _container_requirements(requirements_path.read_bytes())
-        if requirements_path.is_file()
-        else b""
-    )
+
+    dependency_files: list[str] = []
+    selected_setup = (setup_command or "").strip() or None
+    if selected_setup is None:
+        selected_setup, dependency_files = _default_project_setup(project_root)
+        if dependency_files:
+            print(
+                "Notice: detected "
+                + ", ".join(dependency_files)
+                + "; installing project dependencies into the Docker image by "
+                "default (use --setup to customize).",
+                file=sys.stderr,
+                flush=True,
+            )
+    if selected_setup is None:
+        dependency_files = []
 
     dockerfile_lines = [
         f"FROM {base_image}",
+        "RUN apt-get update && apt-get install -y --no-install-recommends git "
+        "&& rm -rf /var/lib/apt/lists/*",
         "ENV PYTHONDONTWRITEBYTECODE=1",
         "ENV PIP_DISABLE_PIP_VERSION_CHECK=1",
+        "WORKDIR /workspace",
     ]
-    if requirements_bytes:
+    if selected_setup:
         dockerfile_lines.extend(
             [
-                "COPY requirements.txt /tmp/deflake-requirements.txt",
-                "RUN python -m pip install --no-cache-dir -r /tmp/deflake-requirements.txt",
+                "COPY . /workspace",
+                f"RUN {selected_setup}",
             ]
         )
     dockerfile_lines.append(
@@ -298,9 +372,14 @@ def _build_image(
     )
     dockerfile = "\n".join(dockerfile_lines) + "\n"
 
-    digest = hashlib.sha256(
-        dockerfile.encode("utf-8") + b"\0" + requirements_bytes
-    ).hexdigest()[:16]
+    hash_material = (
+        dockerfile.encode("utf-8")
+        + b"\0"
+        + (selected_setup or "").encode("utf-8")
+        + b"\0"
+        + _dependency_metadata_bytes(project_root)
+    )
+    digest = hashlib.sha256(hash_material).hexdigest()[:16]
     image_tag = f"deflake-pytest:{digest}"
 
     inspect = subprocess.run(
@@ -316,9 +395,14 @@ def _build_image(
 
     with tempfile.TemporaryDirectory(prefix="deflake-build-") as context:
         context_path = Path(context)
+        if selected_setup:
+            shutil.copytree(
+                project_root,
+                context_path,
+                dirs_exist_ok=True,
+                ignore=_build_context_ignore,
+            )
         (context_path / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-        if requirements_bytes:
-            (context_path / "requirements.txt").write_bytes(requirements_bytes)
 
         build = subprocess.run(
             [docker, "build", "--tag", image_tag, str(context_path)],
@@ -387,13 +471,16 @@ def collect_runs(
     progress: Callable[[dict[str, object]], None] | None = None,
     max_workers: int = DEFAULT_MAX_WORKERS,
     stop_on_failure: bool = False,
+    setup_command: str | None = None,
 ) -> dict[str, object]:
     if runs < 1:
         raise DeflakeError("runs must be at least 1")
 
     project_root = project_root.resolve()
     docker = _docker_executable()
-    image_tag = _build_image(docker, project_root, quiet=quiet)
+    image_tag = _build_image(
+        docker, project_root, quiet=quiet, setup_command=setup_command
+    )
 
     run_id = (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -611,10 +698,13 @@ def run_full_suite(
     target: str | None = None,
     label: str = "full suite",
     quiet: bool = False,
+    setup_command: str | None = None,
 ) -> dict[str, object]:
     project_root = project_root.resolve()
     docker = _docker_executable()
-    image_tag = _build_image(docker, project_root, quiet=quiet)
+    image_tag = _build_image(
+        docker, project_root, quiet=quiet, setup_command=setup_command
+    )
 
     suite_id = (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

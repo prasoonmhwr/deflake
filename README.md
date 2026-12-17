@@ -63,9 +63,13 @@ For a directory and a bare test name, Deflake locates the test file if the name
 is unique within that directory.
 
 The first invocation builds a local image based on `python:<major>.<minor>-slim`
-with pytest (and the project's `requirements.txt`, when present) installed.
-Each run starts a fresh container with the project mounted read-only at
-`/workspace` and runs:
+with `git` and pytest installed. If the project root contains `pyproject.toml`,
+`setup.py`, or `requirements*.txt`, Deflake prints a notice and installs the
+project dependencies into the image by default (`pip install -e .` and each
+`requirements*.txt`). Pass `--setup "<command>"` (for example
+`--setup "pip install -e .[test]"`) to run a custom dependency setup command
+once while building the cached image instead. Each run starts a fresh container
+with the project mounted read-only at `/workspace` and runs:
 
 ```bash
 python -m pytest -p no:cacheprovider --color=no -q <target>
@@ -362,16 +366,30 @@ tests by failure rate, and prints a table with:
 - Test ID
 - Failures/Runs
 - Status (`flaky`, or `consistently broken` when failed in every run)
+- Reproducible (`yes` when the failure rate is at least 5% over the runs,
+  otherwise `no`)
 - First failure excerpt
 
-Results and per-run logs are written to
-`.deflake/scans/<scan-id>/scan.json` and `run-NNN.log`.
+Failures that are caused by the environment (`ModuleNotFoundError`,
+`FileNotFoundError` for a missing binary, `command not found`, missing
+executables, or network errors) are excluded from the flaky/consistently broken
+table and listed in a separate "Environment errors" section. A summary line
+reports them, for example `3 tests excluded: environment errors (missing: git)`.
+
+At the end of the scan Deflake prints the total wall time, the parallel speedup
+(sum of per-run times divided by wall time), the seeds used, and whether CPU
+stress was enabled. Results, per-run logs, and environment-error details are
+written to `.deflake/scans/<scan-id>/scan.json` and `run-NNN.log`.
 
 Options:
 
 ```text
-deflake scan <path> [--runs 30] [--stress] [--output-dir .deflake/scans] [--quiet]
+deflake scan <path> [--runs 30] [--stress] [--setup "<command>"] [--output-dir .deflake/scans] [--quiet]
 ```
+
+`--setup` builds a cached dependency image with the project dependencies
+installed once (for example `--setup "pip install -e .[test]"`). Without it,
+dependency files at the project root trigger a default install automatically.
 
 ## Open a pull request for a fix branch
 
