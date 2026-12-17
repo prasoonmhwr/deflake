@@ -142,14 +142,20 @@ each proposed patch.
    workspace.
 4. It sends the failing logs, source, and any previous attempts to the
    configured LLM and asks for a JSON response containing `diagnosis`,
-   `fix_type`, `confidence`, and a unified diff `patch`. Patch mechanics are
-   kept out of the diagnosis field. The prompt requires observable behavior to
-   be preserved, docstrings/comments to stay accurate, and legitimate
-   application requirements to be fixed in the application rather than masked
-   by stubbing, mocking, seeding, or monkeypatching.
-5. It validates and applies the patch inside the isolated workspace, recomputes
-   hunk counts, tolerates shifted hunk positions, saves a backup, and commits
-   the attempt to the fix branch in git mode.
+   `fix_type`, `confidence`, `scenario_before`, `scenario_after`, and `edits`:
+   a list of `{file, search, replace}` search/replace edits. Patch mechanics
+   are kept out of the diagnosis field. The prompt requires observable behavior
+   to be preserved, docstrings/comments to stay accurate (including class and
+   function docstrings that describe the fixed bug), and legitimate application
+   requirements to be fixed in the application rather than masked by stubbing,
+   mocking, seeding, or monkeypatching.
+5. It applies each edit inside the isolated workspace by exact snippet match,
+   falling back to whitespace-normalized matching. Missing or non-unique
+   snippets produce specific edit errors. Edits are written only after all
+   edits validate successfully; backups are saved and the attempt is committed
+   to the fix branch in git mode. Any LLM, patch, or edit error records the
+   attempt and triggers the next attempt, with the error and current file
+   contents included in the retry prompt.
 6. If a test-change patch adds monkeypatch/mock/patch/seed/freeze, Deflake sets
    `masks_failure_path: true`, rejects the masked patch, retries once with that
    feedback, and shows a strong warning in the report.
@@ -172,9 +178,9 @@ The command prints a JSON summary containing `success`, `fixed`, `branch`,
 `failure_rate`, `initial_failure_rate`, `report_file`, `full_suite`, parallel
 worker and speedup details, and per-attempt details.
 It exits 0 when the target passes with no full-suite regressions and 1 when all
-attempts are exhausted or an operational error occurs. Every patch, backup,
-prompt, LLM response, full-suite log, and verification log is saved under
-`.deflake/fixes/<fix-id>/`.
+attempts are exhausted or an operational error occurs. Every edit list,
+backup, prompt, LLM response, full-suite log, and verification log is saved
+under `.deflake/fixes/<fix-id>/`.
 
 ### Markdown report
 
@@ -194,7 +200,8 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 - A review warning and a **Medium** confidence cap when an app patch has
   `removes_work: true` (net-deleting lines mentioning sleep, delay, retry,
   wait, or timeout)
-- The unified diff that was applied
+- The applied search/replace edits, or `Proposed patch (not applied)` with the
+  edit error when an edit failed (the error is kept out of the diagnosis field)
 - Separate `baseline` and `after fix` full-suite results with their scope,
   failed tests, regressions, 5-run failure classifications, and log paths
 - `Full suite: N known-flaky test(s), no regressions` when failures are

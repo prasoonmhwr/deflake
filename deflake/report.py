@@ -71,6 +71,18 @@ def _fix_type_for(attempt: dict[str, Any] | None) -> tuple[str, str | None]:
     changed = attempt.get("changed_files")
     if isinstance(changed, list) and changed:
         changed_paths = [str(item) for item in changed]
+    else:
+        edits = attempt.get("edits")
+        changed_paths = (
+            [
+                str(edit.get("file"))
+                for edit in edits
+                if isinstance(edit, dict) and isinstance(edit.get("file"), str)
+            ]
+            if isinstance(edits, list)
+            else []
+        )
+    if changed_paths:
         if all(_is_test_path(path) for path in changed_paths):
             return "test change", "patch_inspection"
         return "app fix", "inferred"
@@ -360,13 +372,13 @@ def _primary_attempt(summary: dict[str, Any]) -> dict[str, Any] | None:
     if fixed_attempts:
         return fixed_attempts[-1]
 
-    patched_attempts = [
+    edited_attempts = [
         attempt
         for attempt in attempts
-        if isinstance(attempt.get("patch"), str) and attempt["patch"].strip()
+        if isinstance(attempt.get("edits"), list) and attempt["edits"]
     ]
-    if patched_attempts:
-        return patched_attempts[-1]
+    if edited_attempts:
+        return edited_attempts[-1]
     return attempts[-1]
 
 
@@ -438,17 +450,23 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     )
 
     fix_type, _fix_type_source = _fix_type_for(primary)
+    primary_edits = (
+        [edit for edit in primary.get("edits", []) if isinstance(edit, dict)]
+        if isinstance(primary, dict) and isinstance(primary.get("edits"), list)
+        else []
+    )
     removes_work = bool(summary.get("removes_work"))
     if primary is not None:
         recorded_removes_work = primary.get("removes_work")
         if isinstance(recorded_removes_work, bool):
             removes_work = removes_work or recorded_removes_work
-        elif fix_type.lower() == "app fix":
-            primary_patch = primary.get("patch")
-            if isinstance(primary_patch, str) and primary_patch.strip():
+        elif fix_type.lower() == "app fix" and primary_edits:
+            try:
                 removes_work = removes_work or bool(
-                    patch_work_removal(primary_patch).get("removes_work")
+                    patch_work_removal(primary_edits).get("removes_work")
                 )
+            except Exception:
+                pass
     _confidence_level, confidence_note = _confidence_assessment(
         summary,
         primary,
@@ -481,14 +499,16 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     after_fix_scope = _suite_scope_text(full_suite, summary)
 
     diagnosis = ""
-    patch = ""
     changed_files: list[str] = []
     assertion_modified = False
+    edit_failed = False
+    edit_error = ""
     if primary is not None:
         if isinstance(primary.get("diagnosis"), str):
             diagnosis = primary["diagnosis"].strip()
-        if isinstance(primary.get("patch"), str):
-            patch = primary["patch"].strip()
+        if isinstance(primary.get("error"), str):
+            edit_error = primary["error"].strip()
+        edit_failed = bool(primary.get("edit_failed"))
         changed = primary.get("changed_files")
         if isinstance(changed, list):
             changed_files = [
@@ -497,8 +517,11 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         recorded_assertion_flag = primary.get("assertion_modified")
         if isinstance(recorded_assertion_flag, bool):
             assertion_modified = recorded_assertion_flag
-        if patch and not assertion_modified:
-            assertion_modified = patch_modifies_assertion(patch)
+        if primary_edits and not assertion_modified:
+            try:
+                assertion_modified = patch_modifies_assertion(primary_edits)
+            except Exception:
+                assertion_modified = False
 
     lines: list[str] = [
         "# Deflake Fix Report",
@@ -609,13 +632,8 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     lines.extend(["", "## Diagnosis", ""])
     if diagnosis:
         lines.append(diagnosis)
-    elif primary is not None and primary.get("error"):
-        lines.append(f"No diagnosis was produced. Last error: {primary['error']}")
     else:
         lines.append("No diagnosis was produced.")
-
-    if primary is not None and primary.get("error") and diagnosis:
-        lines.extend(["", f"Patch/application error: {primary['error']}"])
 
     failure_excerpt = summary.get("failure_excerpt")
     lines.extend(["", "## Initial failure excerpt", ""])
@@ -625,12 +643,37 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     else:
         lines.append("No assertion error excerpt was available.")
 
-    lines.extend(["", "## Diff", ""])
-    if patch:
-        fence = "````" if "```" in patch else "```"
-        lines.extend([f"{fence}diff", patch, fence])
+    patch_heading = (
+        "## Proposed patch (not applied)" if edit_failed else "## Diff"
+    )
+    lines.extend(["", patch_heading, ""])
+    if edit_failed and edit_error:
+        lines.extend([f"**Edit error:** {edit_error}", ""])
+    if primary_edits:
+        for index, edit in enumerate(primary_edits, start=1):
+            edit_file = _relative_path(str(edit.get("file", "")), project_root)
+            lines.append(f"### Edit {index}: {_inline_code(edit_file)}")
+            search = str(edit.get("search", ""))
+            replace = str(edit.get("replace", ""))
+            search_fence = "````" if "```" in search else "```"
+            replace_fence = "````" if "```" in replace else "```"
+            lines.extend(
+                [
+                    "Search:",
+                    f"{search_fence}text",
+                    search.rstrip(),
+                    search_fence,
+                    "Replace:",
+                    f"{replace_fence}text",
+                    replace.rstrip(),
+                    replace_fence,
+                    "",
+                ]
+            )
+        if lines and lines[-1] == "":
+            lines.pop()
     else:
-        lines.append("No patch was produced.")
+        lines.append("No edits were produced.")
 
     lines.extend(["", "## Full suite", ""])
 

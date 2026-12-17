@@ -1,4 +1,3 @@
-import difflib
 import json
 import os
 import subprocess
@@ -8,18 +7,11 @@ from deflake.cli import main
 from deflake.fixer import classify_failed_tests, resolve_full_suite_scope
 from deflake.isolation import branch_name_for_target
 from deflake.llm import LLMResponse, parse_patch_response
-from deflake.patch import PatchError, apply_patch
+from deflake.patch import PatchError, apply_edits
 
 
-def make_diff(path: str, old: str, new: str) -> str:
-    return "".join(
-        difflib.unified_diff(
-            old.splitlines(True),
-            new.splitlines(True),
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
-        )
-    )
+def make_edit(path: str, old: str, new: str) -> dict[str, str]:
+    return {"file": path, "search": old, "replace": new}
 
 
 def install_fake_docker(bin_dir: Path, monkeypatch, flaky_file: Path) -> None:
@@ -84,7 +76,7 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
     old = test_file.read_text(encoding="utf-8")
     new = old.replace("BROKEN = True", "FIXED = True")
-    patch = make_diff("test_demo.py", old, new)
+    edit = make_edit("test_demo.py", old, new)
     calls: list[str] = []
 
     def fake_generate(system_prompt, user_prompt, config):
@@ -94,7 +86,7 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
                 "diagnosis": "The flag is still broken.",
                 "fix_type": "app fix",
                 "confidence": "The lock removes the race.",
-                "patch": patch,
+                "edits": [edit],
             }
         )
         return LLMResponse(
@@ -141,6 +133,8 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
 
     attempt = summary["attempts"][0]
     assert attempt["diagnosis"] == "The flag is still broken."
+    assert attempt["edits"] == [edit]
+    assert attempt["edit_failed"] is False
     assert attempt["changed_files"] == ["test_demo.py"]
     assert attempt["model_fix_type"] == "app fix"
     assert attempt["fix_type"] == "test change"
@@ -168,7 +162,7 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     attempt_dir = Path(summary["output_dir"]) / "attempt-01"
     assert (attempt_dir / "prompt.txt").is_file()
     assert (attempt_dir / "response.txt").is_file()
-    assert (attempt_dir / "patch.diff").is_file()
+    assert (attempt_dir / "edits.json").is_file()
     assert (attempt_dir / "backup" / "test_demo.py").read_text(encoding="utf-8") == old
     assert (Path(summary["output_dir"]) / "summary.json").is_file()
 
@@ -190,7 +184,9 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     assert "### after fix" in report
     assert "**Result:** passed" in report
     assert "The flag is still broken." in report
-    assert "```diff" in report
+    assert "## Diff" in report
+    assert "Search:" in report
+    assert "Replace:" in report
     assert "FIXED = True" in report
     assert "## Initial failure excerpt" in report
     assert "E       assert BROKEN" in report
@@ -211,14 +207,25 @@ def test_fix_retries_after_patch_error_and_reports_failure_rate(
     install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
     old = test_file.read_text(encoding="utf-8")
     new = old.replace("BROKEN = True", "FIXED = True")
-    patch = make_diff("test_demo.py", old, new)
+    edit = make_edit("test_demo.py", old, new)
     calls: list[str] = []
 
     def fake_generate(system_prompt, user_prompt, config):
         calls.append(user_prompt)
         if len(calls) == 1:
-            return json.dumps({"diagnosis": "not a diff", "patch": "this is invalid"})
-        return json.dumps({"diagnosis": "make it fixed", "patch": patch})
+            return json.dumps(
+                {
+                    "diagnosis": "bad edit",
+                    "edits": [
+                        {
+                            "file": "test_demo.py",
+                            "search": "NOT PRESENT IN FILE",
+                            "replace": "replacement",
+                        }
+                    ],
+                }
+            )
+        return json.dumps({"diagnosis": "make it fixed", "edits": [edit]})
 
     monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
 
@@ -244,14 +251,19 @@ def test_fix_retries_after_patch_error_and_reports_failure_rate(
     assert summary["success"] is True
     assert len(summary["attempts"]) == 2
     assert summary["attempts"][0]["error"] is not None
+    assert summary["attempts"][0]["edit_failed"] is True
+    assert "not found" in summary["attempts"][0]["error"]
     assert summary["attempts"][0]["verification"] is None
     assert summary["attempts"][1]["changed_files"] == ["test_demo.py"]
     assert summary["attempts"][1]["verification"]["failure_rate"] == 0.0
     assert "Previous attempts" in calls[1]
-    assert "Patch/application error" in calls[1]
+    assert "Edit/application error" in calls[1]
+    assert "not found" in calls[1]
+    assert "BROKEN = True" in calls[1]
+    assert "## test_demo.py" in calls[1]
     report = Path(summary["report_file"]).read_text(encoding="utf-8")
     assert summary["attempts"][0]["error"] in report
-    assert "LLM response did not contain a unified diff" in report
+    assert "not found" in report
 
 
 def test_fix_stops_after_max_attempts_with_nonzero_exit(
@@ -261,12 +273,17 @@ def test_fix_stops_after_max_attempts_with_nonzero_exit(
     install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
     old = test_file.read_text(encoding="utf-8")
     noop = old + "# no-op\n"
-    patch = make_diff("test_demo.py", old, noop)
+    edit = make_edit("test_demo.py", old, noop)
     calls: list[str] = []
 
     def fake_generate(system_prompt, user_prompt, config):
         calls.append(user_prompt)
-        return json.dumps({"diagnosis": "still guessing", "patch": patch if len(calls) == 1 else ""})
+        return json.dumps(
+            {
+                "diagnosis": "still guessing",
+                "edits": [edit] if len(calls) == 1 else [],
+            }
+        )
 
     monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
 
@@ -294,7 +311,7 @@ def test_fix_stops_after_max_attempts_with_nonzero_exit(
     assert summary["failure_rate"] == 1.0
     assert len(summary["attempts"]) == 2
     assert summary["attempts"][0]["verification"]["failure_rate"] == 1.0
-    assert summary["attempts"][1]["error"] == "LLM returned an empty patch"
+    assert summary["attempts"][1]["error"] == "LLM returned no edits"
 
 
 def test_fix_uses_git_worktree_branch_and_retries_regressions(
@@ -326,8 +343,8 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
         "def test_flaky():\n"
         "    assert FIXED\n"
     )
-    patch_one = make_diff("test_demo.py", old, new_with_regression)
-    patch_two = make_diff("test_demo.py", new_with_regression, final_content)
+    edit_one = make_edit("test_demo.py", old, new_with_regression)
+    edit_two = make_edit("test_demo.py", new_with_regression, final_content)
     calls: list[str] = []
 
     def fake_generate(system_prompt, user_prompt, config):
@@ -337,14 +354,14 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
                 {
                     "diagnosis": "First attempt fixes target but breaks another test.",
                     "fix_type": "app fix",
-                    "patch": patch_one,
+                    "edits": [edit_one],
                 }
             )
         return json.dumps(
             {
                 "diagnosis": "Second attempt removes the regression.",
                 "fix_type": "app fix",
-                "patch": patch_two,
+                "edits": [edit_two],
             }
         )
 
@@ -446,19 +463,19 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
 def test_patch_rejects_paths_outside_project(tmp_path) -> None:
     root = tmp_path / "inside"
     root.mkdir()
-    patch = (
-        "--- a/../outside.py\n"
-        "+++ b/../outside.py\n"
-        "@@ -1 +1 @@\n"
-        "-old\n"
-        "+new\n"
-    )
+    edits = [
+        {
+            "file": "../outside.py",
+            "search": "old",
+            "replace": "new",
+        }
+    ]
     try:
-        apply_patch(patch, root)
+        apply_edits(edits, root)
     except PatchError as exc:
         assert "parent-directory" in str(exc)
     else:
-        raise AssertionError("expected patch to be rejected")
+        raise AssertionError("expected edit to be rejected")
 
 
 def test_branch_name_contains_run_id_instead_of_numeric_suffix() -> None:
@@ -533,8 +550,8 @@ def test_fix_rejects_test_change_that_masks_failure_path_and_retries(
         "    monkeypatch.setattr('demo.app.random.random', lambda: 0.0)\n",
     )
     final_content = old.replace("BROKEN = True", "FIXED = True")
-    masked_patch = make_diff("test_demo.py", old, masked_test)
-    final_patch = make_diff("test_demo.py", old, final_content)
+    masked_edit = make_edit("test_demo.py", old, masked_test)
+    final_edit = make_edit("test_demo.py", old, final_content)
     calls: list[str] = []
 
     def fake_generate(system_prompt, user_prompt, config):
@@ -544,14 +561,14 @@ def test_fix_rejects_test_change_that_masks_failure_path_and_retries(
                 {
                     "diagnosis": "Mask the test instead of fixing it.",
                     "fix_type": "test change",
-                    "patch": masked_patch,
+                    "edits": [masked_edit],
                 }
             )
         return json.dumps(
             {
                 "diagnosis": "Fix the application state.",
                 "fix_type": "app fix",
-                "patch": final_patch,
+                "edits": [final_edit],
             }
         )
 
@@ -598,8 +615,11 @@ def test_fix_rejects_test_change_that_masks_failure_path_and_retries(
 
 
 def test_parse_patch_response_accepts_fenced_json() -> None:
-    diagnosis, patch = parse_patch_response(
-        '```json\n{"diagnosis": "reason", "patch": "--- a/x.py\\n+++ b/x.py\\n@@ -1 +1 @@\\n-a\\n+b"}\n```'
+    diagnosis, edits = parse_patch_response(
+        '```json\n'
+        '{"diagnosis": "reason", "edits": '
+        '[{"file": "x.py", "search": "a", "replace": "b"}]}\n'
+        '```'
     )
     assert diagnosis == "reason"
-    assert patch.startswith("--- a/x.py")
+    assert edits == [{"file": "x.py", "search": "a", "replace": "b"}]

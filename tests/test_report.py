@@ -28,9 +28,16 @@ def make_summary(*, fix_type="app fix") -> dict:
                 "diagnosis": "The read-modify-write is not atomic.",
                 "fix_type": fix_type,
                 "confidence": "The lock makes increments atomic.",
-                "patch": "--- a/demo/app.py\n+++ b/demo/app.py\n@@ -1 +1 @@\n-old\n+new",
+                "edits": [
+                    {
+                        "file": "demo/app.py",
+                        "search": "old",
+                        "replace": "new",
+                    }
+                ],
                 "changed_files": ["demo/app.py"],
-                "error": "boom: patch did not apply",
+                "error": "boom: edit did not apply",
+                "edit_failed": True,
                 "model": "auto",
                 "served_model": "glm-5p3",
                 "llm_latency_seconds": 1.234,
@@ -45,7 +52,13 @@ def make_summary(*, fix_type="app fix") -> dict:
                 "diagnosis": "The read-modify-write is not atomic.",
                 "fix_type": fix_type,
                 "confidence": "The lock makes increments atomic.",
-                "patch": "--- a/demo/app.py\n+++ b/demo/app.py\n@@ -1 +1 @@\n-old\n+new",
+                "edits": [
+                    {
+                        "file": "demo/app.py",
+                        "search": "old",
+                        "replace": "new",
+                    }
+                ],
                 "changed_files": ["demo/app.py"],
                 "error": None,
                 "model": "auto",
@@ -74,7 +87,7 @@ def test_report_shows_failed_counts_fix_type_metadata_and_relative_paths() -> No
     assert "**Before failure rate:** 16.0% (8/50 failed)" in report
     assert "**After failure rate:** 0.0% (0/200 failed)" in report
     assert "Needs human review" not in report
-    assert "boom: patch did not apply" in report
+    assert "boom: edit did not apply" in report
     assert "auto (served: glm-5p3)" in report
     assert "1.23s" in report
     assert "100 / 50 / 150" in report
@@ -218,18 +231,43 @@ def test_report_warns_for_masked_failure_path() -> None:
 
 def test_report_warns_when_patch_modifies_assertion() -> None:
     summary = make_summary()
-    summary["attempts"][1]["patch"] = (
-        "--- a/demo/tests/test_flaky.py\n"
-        "+++ b/demo/tests/test_flaky.py\n"
-        "@@ -1 +1 @@\n"
-        "-    assert elapsed < 0.04\n"
-        "+    assert elapsed < 0.05\n"
-    )
+    summary["attempts"][1]["edits"] = [
+        {
+            "file": "demo/tests/test_flaky.py",
+            "search": "    assert elapsed < 0.04",
+            "replace": "    assert elapsed < 0.05",
+        }
+    ]
 
     report = render_fix_report(summary)
 
     assert "**Assertion modified:**" in report
     assert "assert line or loosens a numeric threshold" in report
+
+
+def test_report_labels_failed_edit_as_proposed_patch_not_applied() -> None:
+    summary = make_summary(fix_type="app fix")
+    failed_attempt = summary["attempts"][0]
+    failed_attempt["diagnosis"] = "The lock is held too long."
+    failed_attempt["error"] = "edit for demo/app.py failed: search snippet not found"
+    failed_attempt["edits"] = [
+        {
+            "file": "demo/app.py",
+            "search": "not-present",
+            "replace": "replacement",
+        }
+    ]
+    summary["attempts"] = [failed_attempt]
+    summary["success"] = False
+    summary["fixed"] = False
+
+    report = render_fix_report(summary)
+
+    assert "## Proposed patch (not applied)" in report
+    assert "**Edit error:** edit for demo/app.py failed: search snippet not found" in report
+    diagnosis_section = report.split("## Diagnosis", 1)[1].split("##", 1)[0]
+    assert "The lock is held too long." in diagnosis_section
+    assert "search snippet not found" not in diagnosis_section
 
 
 def test_report_infers_test_change_for_test_only_patch_without_fix_type() -> None:

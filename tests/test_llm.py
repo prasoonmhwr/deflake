@@ -63,7 +63,7 @@ def test_generate_patch_calls_fireworks_chat_completions(tmp_path) -> None:
             "diagnosis": "root cause",
             "fix_type": "app fix",
             "confidence": "high",
-            "patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b",
+            "edits": [{"file": "x.py", "search": "a", "replace": "b"}],
         }
     )
     response_payload = json.dumps(
@@ -127,24 +127,31 @@ def test_generate_patch_calls_fireworks_chat_completions(tmp_path) -> None:
     ]
 
 
-def test_parse_patch_result_reads_fix_type_and_confidence() -> None:
+def test_parse_patch_result_reads_edits_fix_type_and_confidence() -> None:
+    edits = [
+        {"file": "x.py", "search": "a", "replace": "b"},
+    ]
     parsed = parse_patch_result(
         json.dumps(
             {
                 "diagnosis": "root cause",
                 "fix_type": "test change",
                 "confidence": "medium",
-                "patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b",
+                "scenario_before": "old scenario",
+                "scenario_after": "new scenario",
+                "edits": edits,
             }
         )
     )
     assert parsed.diagnosis == "root cause"
     assert parsed.fix_type == "test change"
     assert parsed.confidence == "medium"
-    assert parsed.patch.startswith("--- a/x.py")
+    assert parsed.scenario_before == "old scenario"
+    assert parsed.scenario_after == "new scenario"
+    assert parsed.edits == edits
 
 
-def test_parse_patch_result_extracts_diff_and_cleans_diagnosis() -> None:
+def test_parse_patch_result_cleans_patch_mechanics_from_diagnosis() -> None:
     diagnosis_with_diff = (
         "The deadline includes a blocking cache miss.\n\n"
         "```diff\n"
@@ -161,15 +168,20 @@ def test_parse_patch_result_extracts_diff_and_cleans_diagnosis() -> None:
                 "diagnosis": diagnosis_with_diff,
                 "fix_type": "test change",
                 "confidence": "medium",
-                "patch": "",
+                "edits": [
+                    {
+                        "file": "demo/app.py",
+                        "search": "old",
+                        "replace": "new",
+                    }
+                ],
             }
         )
     )
-    assert parsed.patch.startswith("--- a/demo/tests/test_flaky.py")
-    assert "@@" in parsed.patch
     assert "The deadline includes a blocking cache miss." in parsed.diagnosis
     assert "@@" not in parsed.diagnosis
     assert "--- a/" not in parsed.diagnosis
+    assert parsed.edits[0]["file"] == "demo/app.py"
 
 
 def test_parse_patch_result_removes_embedded_patch_from_diagnosis() -> None:
@@ -185,9 +197,27 @@ def test_parse_patch_result_removes_embedded_patch_from_diagnosis() -> None:
                     "+new\n"
                 ),
                 "fix_type": "app fix",
-                "patch": "--- a/demo/app.py\n+++ b/demo/app.py\n@@ -1 +1 @@\n-old\n+new",
+                "edits": [
+                    {
+                        "file": "demo/app.py",
+                        "search": "old",
+                        "replace": "new",
+                    }
+                ],
             }
         )
     )
     assert parsed.diagnosis == "The lock is missing."
     assert "@@" not in parsed.diagnosis
+
+
+def test_parse_patch_result_rejects_malformed_edits() -> None:
+    with pytest.raises(LLMError):
+        parse_patch_result(
+            json.dumps(
+                {
+                    "diagnosis": "root cause",
+                    "edits": [{"file": "x.py", "search": "", "replace": "b"}],
+                }
+            )
+        )

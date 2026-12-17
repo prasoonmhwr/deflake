@@ -63,7 +63,7 @@ class LLMResponse(str):
 @dataclass(frozen=True)
 class ParsedPatch:
     diagnosis: str
-    patch: str
+    edits: list[dict[str, str]]
     fix_type: str | None = None
     confidence: str | None = None
     scenario_before: str | None = None
@@ -312,9 +312,48 @@ def parse_patch_result(text: str) -> ParsedPatch:
         or data.get("explanation")
         or ""
     )
-    patch = data.get("patch") or data.get("diff") or ""
-    if not isinstance(diagnosis, str) or not isinstance(patch, str):
-        raise LLMError("LLM response 'diagnosis' and 'patch' must be strings")
+    if not isinstance(diagnosis, str):
+        raise LLMError("LLM response 'diagnosis' must be a string")
+
+    raw_edits = data.get("edits")
+    if raw_edits is None and isinstance(data.get("patch"), list):
+        raw_edits = data.get("patch")
+    if raw_edits is None:
+        raw_edits = []
+    if not isinstance(raw_edits, list):
+        raise LLMError(
+            "LLM response 'edits' must be a list of "
+            "{file, search, replace} objects"
+        )
+    edits: list[dict[str, str]] = []
+    for index, raw_edit in enumerate(raw_edits, start=1):
+        if not isinstance(raw_edit, dict):
+            raise LLMError(
+                f"LLM response edit {index} must be an object with "
+                "file, search, and replace"
+            )
+        edit_file = raw_edit.get("file")
+        search = raw_edit.get("search")
+        replace = raw_edit.get("replace")
+        if not isinstance(edit_file, str) or not edit_file.strip():
+            raise LLMError(
+                f"LLM response edit {index} must include a non-empty 'file' string"
+            )
+        if not isinstance(search, str) or not search:
+            raise LLMError(
+                f"LLM response edit {index} must include a non-empty 'search' string"
+            )
+        if not isinstance(replace, str):
+            raise LLMError(
+                f"LLM response edit {index} must include a 'replace' string"
+            )
+        edits.append(
+            {
+                "file": edit_file.strip(),
+                "search": search,
+                "replace": replace,
+            }
+        )
 
     raw_fix_type = data.get("fix_type", data.get("fixType"))
     if raw_fix_type is not None and not isinstance(raw_fix_type, str):
@@ -329,22 +368,13 @@ def parse_patch_result(text: str) -> ParsedPatch:
     if raw_scenario_after is not None and not isinstance(raw_scenario_after, str):
         raise LLMError("LLM response 'scenario_after' must be a string")
 
-    patch_lines = patch.strip().splitlines()
-    if patch_lines and patch_lines[0].strip().startswith("```"):
-        patch_lines = patch_lines[1:]
-    if patch_lines and patch_lines[-1].strip() == "```":
-        patch_lines = patch_lines[:-1]
-    patch = "\n".join(patch_lines).strip()
     diagnosis = diagnosis.strip()
-
-    embedded_diff, diagnosis_without_diff = _extract_diff_from_text(diagnosis)
-    if not patch and embedded_diff:
-        patch = embedded_diff
-    diagnosis = _strip_patch_mechanics(diagnosis_without_diff, patch)
+    _embedded_diff, diagnosis_without_diff = _extract_diff_from_text(diagnosis)
+    diagnosis = _strip_patch_mechanics(diagnosis_without_diff, "")
 
     return ParsedPatch(
         diagnosis=diagnosis,
-        patch=patch,
+        edits=edits,
         fix_type=raw_fix_type.strip() if isinstance(raw_fix_type, str) and raw_fix_type.strip() else None,
         confidence=raw_confidence.strip() if isinstance(raw_confidence, str) and raw_confidence.strip() else None,
         scenario_before=raw_scenario_before.strip() if isinstance(raw_scenario_before, str) and raw_scenario_before.strip() else None,
@@ -352,7 +382,7 @@ def parse_patch_result(text: str) -> ParsedPatch:
     )
 
 
-def parse_patch_response(text: str) -> tuple[str, str]:
-    """Backward-compatible helper returning (diagnosis, patch)."""
+def parse_patch_response(text: str) -> tuple[str, list[dict[str, str]]]:
+    """Backward-compatible helper returning (diagnosis, edits)."""
     result = parse_patch_result(text)
-    return result.diagnosis, result.patch
+    return result.diagnosis, result.edits

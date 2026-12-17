@@ -15,7 +15,7 @@ from deflake.isolation import create_isolated_workspace
 from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_result
 from deflake.patch import (
     PatchError,
-    apply_patch,
+    apply_edits,
     patch_adds_masking,
     patch_modifies_assertion,
     patch_paths,
@@ -46,24 +46,28 @@ Return ONLY a JSON object with exactly these keys:
   "scenario_before": the scenario the test covered before the fix,
   "scenario_after": the scenario the test covers after the fix,
   "confidence": a one-line confidence note about the fix,
-  "patch": a unified diff that fixes the cause.
-Keep diff hunks, file diffs, and patch-application mechanics out of the
-"diagnosis" field; put all changes in "patch".
-The unified diff must apply cleanly to the current project root using standard
-unified diff paths (--- a/path/to/file and +++ b/path/to/file). You may modify
-existing files and add new files, but do not rename or delete files and never
-modify files outside the project root. If the flaky behavior is caused by the
-test itself (for example a timing assumption or test-side race), fix the test
-and set "fix_type" to "test change". Otherwise fix the application code and
-set "fix_type" to "app fix". Do not skip, xfail, delete, or otherwise hide the
-test without fixing the root cause. Return an empty patch only if no code
-change is needed.
+  "edits": a list of search/replace edit objects.
+Each edit object must have exactly these keys:
+  "file": a path relative to the project root,
+  "search": an exact, unique snippet copied from the current file,
+  "replace": the replacement text.
+Apply by exact match, falling back to whitespace-normalized matching; snippets
+must be found and uniquely identify the text to change. Do not return a unified
+diff. Keep diff hunks, file diffs, and patch-application mechanics out of the
+"diagnosis" field; put all changes in "edits". You may modify existing files,
+but do not rename or delete files and never modify files outside the project
+root. If the flaky behavior is caused by the test itself (for example a timing
+assumption or test-side race), fix the test and set "fix_type" to "test change".
+Otherwise fix the application code and set "fix_type" to "app fix". Do not skip,
+xfail, delete, or otherwise hide the test without fixing the root cause. Return
+an empty edits list only if no code change is needed.
 
 Guardrails:
 - Prefer fixing the application code. Only change a test when the test itself is wrong, and explain why.
 - You must not weaken assertions, shrink inputs or randomness to fit a threshold, add retries or sleeps to hide failures, or skip or delete tests.
 - Preserve observable behavior. Do not remove work, discard results, or change return values to meet a threshold. Update docstrings and comments that your fix makes false.
 - Before choosing test change, state the requirement the test checks and whether the application violates it. If the application violates a legitimate requirement, you must change the application. Stubbing, mocking, seeding or monkeypatching away the code path that fails is not a fix.
+- When your fix changes a class or function docstring that describes the bug, you must update that docstring to accurately describe the fixed behavior.
 """
 
 
@@ -291,11 +295,15 @@ def collect_source_files(
     project_root: Path,
     target: str,
     logs: list[tuple[str, str]],
+    extra_files: list[str] | None = None,
 ) -> dict[str, str]:
     project_root = project_root.resolve()
     queued: list[Path] = []
     queued.extend(_target_source_files(project_root, target))
     queued.extend(_log_source_files(project_root, logs))
+    for relative in extra_files or []:
+        if isinstance(relative, str) and relative.strip():
+            queued.append(project_root / relative)
 
     seen: set[Path] = set()
     ordered: list[Path] = []
@@ -467,8 +475,10 @@ def build_user_prompt(
         f"CLI test argument: {test_arg}",
         f"This is repair attempt {attempt_number} of {max_attempts}.",
         "",
-        "Return a JSON object with `diagnosis` and `patch` keys. The patch must be a",
-        "unified diff relative to the project root. Do not rename or delete files.",
+        "Return a JSON object with `diagnosis` and `edits` keys. `edits` must be a",
+        "list of {file, search, replace} objects where `search` is an exact snippet",
+        "from the current file. Do not return a unified diff and do not rename or",
+        "delete files.",
     ]
 
     if previous_attempts:
@@ -480,7 +490,7 @@ def build_user_prompt(
                 lines.append(f"Diagnosis: {diagnosis}")
             error = attempt.get("error")
             if error:
-                lines.append(f"Patch/application error: {error}")
+                lines.append(f"Edit/application error: {error}")
             if attempt.get("masks_failure_path"):
                 mask_terms = attempt.get("mask_terms")
                 terms_text = (
@@ -489,17 +499,30 @@ def build_user_prompt(
                     else "monkeypatch/mock/patch/seed/freeze"
                 )
                 lines.append(
-                    "masks_failure_path: true — the test-change patch added "
+                    "masks_failure_path: true — the test-change edit added "
                     f"{terms_text} to mask the failing code path. Retry without "
                     "stubbing, mocking, seeding, freezing, or monkeypatching away "
                     "the code path that fails."
                 )
-            patch = attempt.get("patch")
-            if isinstance(patch, str) and patch.strip():
-                lines.append("Patch proposed:")
-                lines.append("```diff")
-                lines.append(_truncate(patch, MAX_PREVIOUS_PATCH_CHARS).rstrip())
-                lines.append("```")
+            edits = attempt.get("edits")
+            if isinstance(edits, list) and edits:
+                lines.append("Edits proposed:")
+                for index, edit in enumerate(edits, start=1):
+                    if not isinstance(edit, dict):
+                        continue
+                    lines.append(f"### Edit {index}: {edit.get('file')}")
+                    lines.append("Search:")
+                    lines.append("```text")
+                    lines.append(
+                        _truncate(str(edit.get("search", "")), MAX_PREVIOUS_PATCH_CHARS).rstrip()
+                    )
+                    lines.append("```")
+                    lines.append("Replace:")
+                    lines.append("```text")
+                    lines.append(
+                        _truncate(str(edit.get("replace", "")), MAX_PREVIOUS_PATCH_CHARS).rstrip()
+                    )
+                    lines.append("```")
             verification = attempt.get("verification")
             if isinstance(verification, dict):
                 lines.append(
@@ -958,16 +981,17 @@ def fix_test(
                 "removed_work_lines": 0,
                 "added_work_lines": 0,
                 "work_terms": [],
-                "patch": None,
+                "edits": [],
                 "changed_files": [],
                 "error": None,
+                "edit_failed": False,
                 "verification": None,
                 "full_suite": None,
                 "success": False,
                 "commit": None,
                 "prompt_file": None,
                 "response_file": None,
-                "patch_file": None,
+                "edits_file": None,
                 "model": None,
                 "served_model": None,
                 "llm_latency_seconds": None,
@@ -977,10 +1001,21 @@ def fix_test(
                 "total_elapsed_seconds": None,
             }
 
+            retry_files: list[str] = []
+            for previous in attempts:
+                previous_edits = previous.get("edits")
+                if isinstance(previous_edits, list):
+                    for edit in previous_edits:
+                        if isinstance(edit, dict) and isinstance(edit.get("file"), str):
+                            retry_files.append(edit["file"])
+                previous_changed = previous.get("changed_files")
+                if isinstance(previous_changed, list):
+                    retry_files.extend(str(item) for item in previous_changed)
             sources = collect_source_files(
                 work_root,
                 target,
                 current_logs,
+                extra_files=retry_files,
             )
             prompt = build_user_prompt(
                 path_arg=path_arg,
@@ -1004,7 +1039,28 @@ def fix_test(
                 )
 
             llm_started = time.monotonic()
-            raw_response = generate_patch(SYSTEM_PROMPT, prompt, llm_config)
+            try:
+                raw_response = generate_patch(SYSTEM_PROMPT, prompt, llm_config)
+            except LLMError as exc:
+                error_message = str(exc)
+                attempt_record["error"] = error_message
+                attempt_record["total_elapsed_seconds"] = round(
+                    time.monotonic() - attempt_started, 4
+                )
+                attempts.append(attempt_record)
+                summary["failure_rate"] = last_failure_rate
+                summary["failure_percentage"] = (
+                    round(last_failure_rate * 100, 2)
+                    if last_failure_rate is not None
+                    else None
+                )
+                persist_summary()
+                if not quiet:
+                    print(
+                        f"Attempt {attempt_number}/{max_attempts} failed: {error_message}",
+                        file=sys.stderr,
+                    )
+                continue
             fallback_llm_latency = round(time.monotonic() - llm_started, 4)
             response_file = attempt_dir / "response.txt"
             response_file.write_text(str(raw_response), encoding="utf-8")
@@ -1023,9 +1079,9 @@ def fix_test(
             try:
                 parsed = parse_patch_result(raw_response)
                 diagnosis = parsed.diagnosis
-                patch_text = parsed.patch
+                edits = parsed.edits
                 attempt_record["diagnosis"] = diagnosis
-                attempt_record["patch"] = patch_text or None
+                attempt_record["edits"] = edits
                 attempt_record["confidence"] = parsed.confidence
                 attempt_record["scenario_before"] = parsed.scenario_before
                 attempt_record["scenario_after"] = parsed.scenario_after
@@ -1037,14 +1093,16 @@ def fix_test(
                     "model" if model_fix_type is not None else None
                 )
 
-                if not patch_text:
-                    raise PatchError("LLM returned an empty patch")
+                if not edits:
+                    raise PatchError("LLM returned no edits")
 
-                patch_file = attempt_dir / "patch.diff"
-                patch_file.write_text(patch_text + "\n", encoding="utf-8")
-                attempt_record["patch_file"] = str(patch_file)
+                edits_file = attempt_dir / "edits.json"
+                edits_file.write_text(
+                    json.dumps(edits, indent=2) + "\n", encoding="utf-8"
+                )
+                attempt_record["edits_file"] = str(edits_file)
 
-                planned_files = patch_paths(patch_text)
+                planned_files = patch_paths(edits)
                 final_fix_type = model_fix_type
                 fix_type_source = "model" if model_fix_type is not None else None
                 if planned_files and all(is_test_file(path) for path in planned_files):
@@ -1057,7 +1115,7 @@ def fix_test(
                 attempt_record["fix_type"] = final_fix_type
                 attempt_record["fix_type_source"] = fix_type_source
 
-                work_removal = assess_patch_work(patch_text, final_fix_type)
+                work_removal = assess_patch_work(edits, final_fix_type)
                 attempt_record["removes_work"] = bool(
                     work_removal.get("removes_work")
                 )
@@ -1076,7 +1134,7 @@ def fix_test(
                 if attempt_record["removes_work"]:
                     summary["removes_work"] = True
 
-                masking = assess_patch_masking(patch_text, final_fix_type)
+                masking = assess_patch_masking(edits, final_fix_type)
                 raw_mask_terms = masking.get("mask_terms")
                 mask_terms = (
                     [str(item) for item in raw_mask_terms]
@@ -1094,20 +1152,20 @@ def fix_test(
                         mask_retry_granted = True
                         attempt_limit = max(attempt_limit, attempt_number + 1)
                     raise PatchError(
-                        "masks_failure_path: test-change patch adds "
+                        "masks_failure_path: test-change edit adds "
                         + ", ".join(mask_terms)
                         + " to mask the failing code path; retry without "
                         "stubbing, mocking, seeding, freezing, or monkeypatching "
                         "away the failure path."
                     )
 
-                changed_files = apply_patch(
-                    patch_text,
+                changed_files = apply_edits(
+                    edits,
                     work_root,
                     backup_dir=attempt_dir / "backup",
                 )
                 attempt_record["changed_files"] = changed_files
-                attempt_record["assertion_modified"] = patch_modifies_assertion(patch_text)
+                attempt_record["assertion_modified"] = patch_modifies_assertion(edits)
 
                 commit_line = " ".join((diagnosis or target).split())[:120]
                 attempt_record["commit"] = workspace.commit(
@@ -1116,6 +1174,7 @@ def fix_test(
             except (LLMError, PatchError) as exc:
                 error_message = str(exc)
                 attempt_record["error"] = error_message
+                attempt_record["edit_failed"] = isinstance(exc, PatchError)
                 attempt_record["total_elapsed_seconds"] = round(
                     time.monotonic() - attempt_started, 4
                 )
