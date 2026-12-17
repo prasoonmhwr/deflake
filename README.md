@@ -333,6 +333,36 @@ deflake dashboard [--host 127.0.0.1] [--port 8000] [--artifacts-dir .deflake]
 The dashboard also exposes `GET /api/state` for the current aggregate and
 session data and `GET /healthz` for a simple health check.
 
+## Scan the whole suite for flaky tests
+
+```bash
+deflake scan <path> --runs 30
+```
+
+`scan` runs the whole pytest suite inside Docker `--runs` times in parallel
+containers (8 at a time). Every run gets a distinct random seed, exposed via
+`PYTHONHASHSEED`, `DEFLAKE_SEED`, and `random.seed(...)` before pytest starts.
+
+Use `--stress` to start a busy-loop process (`while True: pass`) alongside each
+pytest run inside its container.
+
+The scan parses failed test IDs and the first failure excerpt per test, ranks
+tests by failure rate, and prints a table with:
+
+- Test ID
+- Failures/Runs
+- Status (`flaky`, or `consistently broken` when failed in every run)
+- First failure excerpt
+
+Results and per-run logs are written to
+`.deflake/scans/<scan-id>/scan.json` and `run-NNN.log`.
+
+Options:
+
+```text
+deflake scan <path> [--runs 30] [--stress] [--output-dir .deflake/scans] [--quiet]
+```
+
 ## Open a pull request for a fix branch
 
 After `deflake fix` completes, push the branch name reported in its JSON

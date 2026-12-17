@@ -10,6 +10,7 @@ from deflake.fixer import fix_test
 from deflake.llm import load_llm_config
 from deflake.pr import open_pull_request
 from deflake.runner import DeflakeError, collect_runs, resolve_project_root, resolve_target
+from deflake.scanner import render_scan_table, scan_suite
 
 
 def positive_int(value: str) -> int:
@@ -163,6 +164,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Git remote to push to (default: origin).",
     )
     pr_parser.set_defaults(func=command_pr)
+
+    scan_parser = subparsers.add_parser(
+        "scan",
+        help="Run the whole pytest suite repeatedly with different seeds and rank failures.",
+    )
+    scan_parser.add_argument("path", help="Project directory or test path to scan.")
+    scan_parser.add_argument(
+        "--runs",
+        type=positive_int,
+        default=30,
+        help="Number of seeded suite runs (default: 30).",
+    )
+    scan_parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="Run a busy-loop CPU stress process alongside each test run.",
+    )
+    scan_parser.add_argument(
+        "--output-dir",
+        default=".deflake/scans",
+        help="Directory where scan artifacts are written (default: .deflake/scans).",
+    )
+    scan_parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Do not print progress to stderr.",
+    )
+    scan_parser.set_defaults(func=command_scan)
     return parser
 
 
@@ -263,6 +292,25 @@ def command_pr(args: argparse.Namespace) -> int:
         remote=args.remote,
     )
     print(json.dumps(summary, indent=2))
+    return 0
+
+
+def command_scan(args: argparse.Namespace) -> int:
+    source_path = Path(args.path).expanduser()
+    if not source_path.exists():
+        raise DeflakeError(f"path does not exist: {args.path}")
+    resolved_path = source_path.resolve()
+    project_root = resolve_project_root(resolved_path)
+    summary = scan_suite(
+        project_root=project_root,
+        source_path=resolved_path,
+        path_arg=args.path,
+        runs=args.runs,
+        stress=args.stress,
+        output_dir=Path(args.output_dir).expanduser().resolve(),
+        quiet=args.quiet,
+    )
+    print(render_scan_table(summary))
     return 0
 
 
