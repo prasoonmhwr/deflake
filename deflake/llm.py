@@ -6,7 +6,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from deflake.config import load_config
@@ -68,6 +68,7 @@ class ParsedPatch:
     confidence: str | None = None
     scenario_before: str | None = None
     scenario_after: str | None = None
+    behavior_changes: list[str] = field(default_factory=list)
 
 
 def load_llm_config(
@@ -367,6 +368,17 @@ def parse_patch_result(text: str) -> ParsedPatch:
     raw_scenario_after = data.get("scenario_after")
     if raw_scenario_after is not None and not isinstance(raw_scenario_after, str):
         raise LLMError("LLM response 'scenario_after' must be a string")
+    raw_behavior_changes = data.get("behavior_changes", [])
+    if raw_behavior_changes is None:
+        raw_behavior_changes = []
+    if not isinstance(raw_behavior_changes, list):
+        raise LLMError("LLM response 'behavior_changes' must be a list of strings")
+    behavior_changes: list[str] = []
+    for item in raw_behavior_changes:
+        if not isinstance(item, str):
+            raise LLMError("LLM response 'behavior_changes' must be a list of strings")
+        if item.strip():
+            behavior_changes.append(item.strip())
 
     diagnosis = diagnosis.strip()
     _embedded_diff, diagnosis_without_diff = _extract_diff_from_text(diagnosis)
@@ -379,6 +391,7 @@ def parse_patch_result(text: str) -> ParsedPatch:
         confidence=raw_confidence.strip() if isinstance(raw_confidence, str) and raw_confidence.strip() else None,
         scenario_before=raw_scenario_before.strip() if isinstance(raw_scenario_before, str) and raw_scenario_before.strip() else None,
         scenario_after=raw_scenario_after.strip() if isinstance(raw_scenario_after, str) and raw_scenario_after.strip() else None,
+        behavior_changes=behavior_changes,
     )
 
 

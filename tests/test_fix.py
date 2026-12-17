@@ -541,6 +541,85 @@ def test_fix_mixed_change_checks_original_code_and_shows_scenarios(
     assert "Search:" not in report
 
 
+def test_fix_snapshots_dirty_working_tree_as_base_commit(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project, test_file = make_project(tmp_path)
+    install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=project, check=True)
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial"],
+        cwd=project,
+        check=True,
+    )
+    (project / "dirty.txt").write_text("uncommitted local notes\n", encoding="utf-8")
+
+    old = test_file.read_text(encoding="utf-8")
+    new = old.replace("BROKEN = True", "FIXED = True")
+    edit = make_edit("test_demo.py", old, new)
+
+    def fake_generate(system_prompt, user_prompt, config):
+        return json.dumps(
+            {
+                "diagnosis": "Fix the flag.",
+                "fix_type": "app fix",
+                "edits": [edit],
+            }
+        )
+
+    monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
+
+    exit_code = main(
+        [
+            "fix",
+            str(test_file),
+            "test_flaky",
+            "--runs",
+            "2",
+            "--attempts",
+            "1",
+            "--initial-runs",
+            "1",
+            "--quiet",
+            "--output-dir",
+            str(tmp_path / "fixes"),
+        ]
+    )
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "working tree is dirty" in captured.err
+    summary = json.loads(captured.out)
+    assert summary["working_tree_dirty"] is True
+    snapshot = summary["snapshot_commit"]
+    assert snapshot
+    assert summary["base_commit"] == snapshot
+    subject = subprocess.run(
+        ["git", "show", "-s", "--format=%s", snapshot],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert subject == "deflake: working-tree snapshot"
+    assert "dirty.txt" not in str(summary.get("diff") or "")
+    branch_name = summary["branch"]
+    dirty_in_branch = subprocess.run(
+        ["git", "show", f"{branch_name}:dirty.txt"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert dirty_in_branch.stdout == "uncommitted local notes\n"
+    assert "dirty.txt" not in Path(summary["report_file"]).read_text(encoding="utf-8")
+
+
 def test_patch_rejects_paths_outside_project(tmp_path) -> None:
     root = tmp_path / "inside"
     root.mkdir()
@@ -755,8 +834,10 @@ def test_fix_rejects_test_change_that_masks_failure_path_and_retries(
     assert "monkeypatch" in calls[1]
 
     report = Path(summary["report_file"]).read_text(encoding="utf-8")
-    assert "WARNING — failure path masked" in report
-    assert "masks_failure_path: true" in report
+    assert "**Guardrail:**" in report
+    assert "monkeypatch" in report
+    assert "a retry followed" in report
+    assert "WARNING — failure path masked" not in report
     assert "Failed: masked path" in report
 
 

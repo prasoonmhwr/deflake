@@ -136,14 +136,18 @@ each proposed patch.
    `deflake/<test-name>-<timestamp>-<run-id>` when the project is a git
    repository, or an isolated copy otherwise. The user's working tree is never
    modified. The branch name is reported in the JSON summary and markdown
-   report.
+   report. If the working tree is dirty, Deflake prints a warning, syncs the
+   uncommitted changes into the worktree, and creates a snapshot commit named
+   `deflake: working-tree snapshot`; that snapshot commit is used as
+   `base_commit` for diffs and PR base comparisons.
 3. It gathers the test file, source files referenced in tracebacks, and
    project modules reachable through Python imports from the isolated
    workspace.
 4. It sends the failing logs, source, and any previous attempts to the
    configured LLM and asks for a JSON response containing `diagnosis`,
-   `fix_type`, `confidence`, `scenario_before`, `scenario_after`, and `edits`:
-   a list of `{file, search, replace}` search/replace edits. Patch mechanics
+   `fix_type`, `confidence`, `scenario_before`, `scenario_after`,
+   `behavior_changes`, and `edits`: a list of `{file, search, replace}`
+   search/replace edits. Patch mechanics
    are kept out of the diagnosis field. The prompt requires observable behavior
    to be preserved, docstrings/comments to stay accurate (including class and
    function docstrings that describe the fixed bug), and legitimate application
@@ -210,11 +214,17 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
   fix** warning if the modified test passes on the original unfixed code
 - An **Assertion modified** warning if the patch changes an assert line or
   loosens a numeric threshold
-- A strong **WARNING — failure path masked** block if any attempt has
-  `masks_failure_path: true`
+- A strong **WARNING — failure path masked** block only when the final attempt
+  has `masks_failure_path: true`; earlier rejected masked attempts show an
+  informational **Guardrail** line with the rejected pattern and that a retry
+  followed
 - A review warning and a **Medium** confidence cap when an app patch has
   `removes_work: true` (net-deleting lines mentioning sleep, delay, retry,
   wait, or timeout)
+- `behavior_changes` shown in the report, with a review warning and a **Medium**
+  confidence cap when the list is non-empty
+- A **Time** summary line with total LLM time, verification wall time, and
+  total elapsed time
 - The unified diff from the base commit to the fix commit, or `Proposed patch
   (not applied)` with the edit error when an edit failed (the error is kept out
   of the diagnosis field; raw edits remain in `edits.json`)

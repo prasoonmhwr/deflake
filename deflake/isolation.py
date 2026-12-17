@@ -58,6 +58,24 @@ def _unique_branch_name(git: str, repo_root: Path, base: str) -> str:
     return candidate
 
 
+def _is_working_tree_dirty(git: str, repo_root: Path) -> bool:
+    status = _run_git(git, repo_root, ["status", "--porcelain"])
+    if status.returncode != 0:
+        return False
+    for line in status.stdout.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        path_text = line[3:].strip() if len(line) > 3 else line.strip()
+        paths = [part.strip() for part in path_text.split(" -> ")]
+        if all(
+            path == ".deflake" or path.startswith(".deflake/")
+            for path in paths
+        ):
+            continue
+        return True
+    return False
+
+
 def _sync_user_changes(git: str, repo_root: Path, worktree_path: Path) -> bool:
     diff = _run_git(git, repo_root, ["diff", "--binary", "HEAD"])
     if diff.returncode != 0:
@@ -103,6 +121,8 @@ class IsolatedWorkspace:
     git: str | None = None
     base_commit: str | None = None
     cleanup_copy: bool = False
+    working_tree_dirty: bool = False
+    snapshot_commit: str | None = None
 
     def diff(self, base_commit: str | None = None, head_commit: str | None = None) -> str:
         if (
@@ -225,6 +245,7 @@ def create_isolated_workspace(
             ["worktree", "add", "-b", branch, str(worktree_path)],
         )
         if create.returncode == 0:
+            working_tree_dirty = _is_working_tree_dirty(git, repo_root)
             synced = _sync_user_changes(git, repo_root, worktree_path)
             try:
                 relative_project = project_root.relative_to(repo_root)
@@ -236,7 +257,7 @@ def create_isolated_workspace(
                 else worktree_path
             )
             if synced and work_root.exists():
-                return IsolatedWorkspace(
+                workspace = IsolatedWorkspace(
                     root=work_root,
                     branch=branch,
                     mode="git-worktree",
@@ -245,7 +266,14 @@ def create_isolated_workspace(
                     temp_parent=temp_parent,
                     git=git,
                     base_commit=base_commit,
+                    working_tree_dirty=working_tree_dirty,
                 )
+                if working_tree_dirty:
+                    snapshot = workspace.commit("deflake: working-tree snapshot")
+                    if snapshot:
+                        workspace.base_commit = snapshot
+                        workspace.snapshot_commit = snapshot
+                return workspace
             _run_git(
                 git,
                 repo_root,

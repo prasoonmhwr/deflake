@@ -258,6 +258,7 @@ def _confidence_assessment(
     fix_type: str,
     initial_runs: Any,
     removes_work: bool = False,
+    behavior_changes: list[str] | None = None,
 ) -> tuple[str, str]:
     attempts = summary.get("attempts")
     attempts_used = len(attempts) if isinstance(attempts, list) else 0
@@ -305,6 +306,9 @@ def _confidence_assessment(
     if removes_work and level == "High":
         level = "Medium"
         cap_reasons.append("capped at Medium because removes_work is true")
+    if behavior_changes and level == "High":
+        level = "Medium"
+        cap_reasons.append("capped at Medium because behavior_changes is not empty")
 
     note = f"{level} confidence: {reason}."
     if cap_reasons:
@@ -489,6 +493,20 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 )
             except Exception:
                 pass
+    behavior_changes: list[str] = []
+    raw_primary_changes = (
+        primary.get("behavior_changes") if isinstance(primary, dict) else None
+    )
+    raw_summary_changes = summary.get("behavior_changes")
+    raw_changes = (
+        raw_primary_changes
+        if isinstance(raw_primary_changes, list)
+        else raw_summary_changes
+    )
+    if isinstance(raw_changes, list):
+        behavior_changes = [
+            str(change).strip() for change in raw_changes if str(change).strip()
+        ]
     _confidence_level, confidence_note = _confidence_assessment(
         summary,
         primary,
@@ -496,6 +514,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         fix_type,
         initial_runs,
         removes_work=removes_work,
+        behavior_changes=behavior_changes,
     )
     rule_of_three_text = _rule_of_three_text(verification)
 
@@ -562,6 +581,34 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     if primary is not None and primary.get("fix_suspect"):
         fix_suspect = True
 
+    def _sum_attempt_field(field_name: str) -> float:
+        total = 0.0
+        for attempt in attempts_list:
+            if not isinstance(attempt, dict):
+                continue
+            value = attempt.get(field_name)
+            if isinstance(value, (int, float)):
+                total += float(value)
+        return total
+
+    llm_time_value = summary.get("total_llm_seconds")
+    if not isinstance(llm_time_value, (int, float)):
+        llm_time_value = _sum_attempt_field("llm_latency_seconds")
+    verification_wall_value = summary.get("verification_wall_seconds")
+    if not isinstance(verification_wall_value, (int, float)):
+        verification_wall_value = 0.0
+        for attempt in attempts_list:
+            if not isinstance(attempt, dict):
+                continue
+            verification_for_time = attempt.get("verification")
+            if isinstance(verification_for_time, dict):
+                wall = verification_for_time.get("wall_seconds")
+                if isinstance(wall, (int, float)):
+                    verification_wall_value += float(wall)
+    total_elapsed_value = summary.get("total_elapsed_seconds")
+    if not isinstance(total_elapsed_value, (int, float)):
+        total_elapsed_value = _sum_attempt_field("total_elapsed_seconds")
+
     lines: list[str] = [
         "# Deflake Fix Report",
         "",
@@ -579,11 +626,18 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         f"- **after fix full suite:** {after_fix_suite_summary} (scope: `{after_fix_scope}`)",
         f"- **Confidence:** {confidence_note}",
         f"- **Rule of three upper bound:** {rule_of_three_text}",
+        f"- **Time:** total LLM {float(llm_time_value):.2f}s; verification wall "
+        f"{float(verification_wall_value):.2f}s; total elapsed "
+        f"{float(total_elapsed_value):.2f}s",
     ]
     if scenario_before:
         lines.append(f"- **scenario_before:** {scenario_before}")
     if scenario_after:
         lines.append(f"- **scenario_after:** {scenario_after}")
+    if behavior_changes:
+        lines.append("- **behavior_changes:**")
+        for change in behavior_changes:
+            lines.append(f"  - {change}")
     if isinstance(original_check, dict):
         fails_text = original_check.get("fails_on_original")
         if not isinstance(fails_text, str):
@@ -632,29 +686,63 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             ]
         )
 
-    masked_attempts = [
+    if behavior_changes:
+        lines.extend(
+            [
+                "",
+                "> **Review warning (`behavior_changes`):** This fix reports "
+                "observable application behavior changes: "
+                + "; ".join(behavior_changes)
+                + ". Confirm these changes are intentional and acceptable.",
+            ]
+        )
+
+    final_attempt_index: int | None = None
+    final_attempt: dict[str, Any] | None = None
+    for index in range(len(attempts_list) - 1, -1, -1):
+        candidate = attempts_list[index]
+        if isinstance(candidate, dict):
+            final_attempt_index = index
+            final_attempt = candidate
+            break
+    final_masked = bool(
+        final_attempt is not None and final_attempt.get("masks_failure_path")
+    )
+    earlier_masked_attempts = [
         attempt
-        for attempt in attempts_list
-        if isinstance(attempt, dict) and attempt.get("masks_failure_path")
+        for index, attempt in enumerate(attempts_list)
+        if index != final_attempt_index
+        and isinstance(attempt, dict)
+        and attempt.get("masks_failure_path")
     ]
-    if masked_attempts or summary.get("masks_failure_path"):
-        details = []
-        for attempt in masked_attempts:
-            terms = attempt.get("mask_terms")
-            terms_text = (
-                ", ".join(str(item) for item in terms)
-                if isinstance(terms, list) and terms
-                else "monkeypatch/mock/patch/seed/freeze"
-            )
-            details.append(f"attempt {attempt.get('attempt')}: {terms_text}")
-        detail_text = f" ({'; '.join(details)})" if details else ""
+    if final_masked and final_attempt is not None:
+        terms = final_attempt.get("mask_terms")
+        terms_text = (
+            ", ".join(str(item) for item in terms)
+            if isinstance(terms, list) and terms
+            else "monkeypatch/mock/patch/seed/freeze"
+        )
         lines.extend(
             [
                 "",
                 "> **WARNING — failure path masked (`masks_failure_path: true`):** "
-                "A test-change patch added monkeypatch/mock/patch/seed/freeze to "
-                f"mask the failing code path{detail_text}. This hides the failure "
+                "The final test-change patch added "
+                f"{terms_text} to mask the failing code path. This hides the failure "
                 "instead of fixing it and must not be merged without human review.",
+            ]
+        )
+    for attempt in earlier_masked_attempts:
+        terms = attempt.get("mask_terms")
+        terms_text = (
+            ", ".join(str(item) for item in terms)
+            if isinstance(terms, list) and terms
+            else "monkeypatch/mock/patch/seed/freeze"
+        )
+        lines.extend(
+            [
+                "",
+                f"> **Guardrail:** Attempt {attempt.get('attempt')} was rejected "
+                f"for using a masked-failure pattern ({terms_text}); a retry followed.",
             ]
         )
 

@@ -55,6 +55,7 @@ Return ONLY a JSON object with exactly these keys:
   "fix_type": either "app fix" or "test change",
   "scenario_before": the scenario the test covered before the fix,
   "scenario_after": the scenario the test covers after the fix,
+  "behavior_changes": a list of observable application behavior changes, if any,
   "confidence": a one-line confidence note about the fix,
   "edits": a list of search/replace edit objects.
 Each edit object must have exactly these keys:
@@ -896,6 +897,7 @@ def fix_test(
     quiet: bool = False,
 ) -> dict[str, object]:
     project_root = project_root.resolve()
+    fix_started = time.monotonic()
     fix_id = (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         + "-"
@@ -935,11 +937,17 @@ def fix_test(
         "regressions": [],
         "masks_failure_path": False,
         "removes_work": False,
+        "behavior_changes": [],
         "base_commit": None,
         "fix_commit": None,
         "diff": None,
         "fix_suspect": False,
         "original_code_check": None,
+        "working_tree_dirty": False,
+        "snapshot_commit": None,
+        "total_llm_seconds": 0.0,
+        "verification_wall_seconds": 0.0,
+        "total_elapsed_seconds": 0.0,
         "logs_source": str(logs_path) if logs_path is not None else "initial_run",
         "output_dir": str(fix_dir),
         "summary_file": str(summary_path),
@@ -948,6 +956,27 @@ def fix_test(
     }
 
     def persist_summary() -> None:
+        total_llm = 0.0
+        verification_wall = 0.0
+        for attempt in attempts:
+            if not isinstance(attempt, dict):
+                continue
+            llm_latency = attempt.get("llm_latency_seconds")
+            if isinstance(llm_latency, (int, float)):
+                total_llm += float(llm_latency)
+            verification = attempt.get("verification")
+            if isinstance(verification, dict):
+                wall_seconds = verification.get("wall_seconds")
+                if isinstance(wall_seconds, (int, float)):
+                    verification_wall += float(wall_seconds)
+        summary["total_llm_seconds"] = round(total_llm, 4)
+        summary["verification_wall_seconds"] = round(verification_wall, 4)
+        summary["total_elapsed_seconds"] = round(time.monotonic() - fix_started, 4)
+        summary["timing"] = {
+            "total_llm_seconds": summary["total_llm_seconds"],
+            "verification_wall_seconds": summary["verification_wall_seconds"],
+            "total_elapsed_seconds": summary["total_elapsed_seconds"],
+        }
         _write_json(summary_path, summary)
         try:
             write_fix_report(summary, report_path)
@@ -1052,6 +1081,24 @@ def fix_test(
     summary["branch"] = workspace.branch
     summary["isolation"] = workspace.mode
     summary["base_commit"] = workspace.base_commit
+    summary["working_tree_dirty"] = workspace.working_tree_dirty
+    summary["snapshot_commit"] = workspace.snapshot_commit
+    if workspace.working_tree_dirty:
+        if workspace.snapshot_commit:
+            print(
+                "Warning: working tree is dirty; created snapshot commit "
+                f"{workspace.snapshot_commit[:12]} (deflake: working-tree snapshot) "
+                "and using it as base_commit.",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                "Warning: working tree is dirty; synced uncommitted changes into "
+                "the isolated workspace.",
+                file=sys.stderr,
+                flush=True,
+            )
     suite_target, suite_scope = resolve_full_suite_scope(project_root, target)
     summary["suite_scope"] = suite_scope
     baseline_full_suite = run_full_suite(
@@ -1106,6 +1153,7 @@ def fix_test(
                 "confidence": None,
                 "scenario_before": None,
                 "scenario_after": None,
+                "behavior_changes": [],
                 "assertion_modified": False,
                 "masks_failure_path": False,
                 "mask_terms": [],
@@ -1178,6 +1226,9 @@ def fix_test(
             except LLMError as exc:
                 error_message = str(exc)
                 attempt_record["error"] = error_message
+                attempt_record["llm_latency_seconds"] = round(
+                    time.monotonic() - llm_started, 4
+                )
                 attempt_record["total_elapsed_seconds"] = round(
                     time.monotonic() - attempt_started, 4
                 )
@@ -1219,6 +1270,8 @@ def fix_test(
                 attempt_record["confidence"] = parsed.confidence
                 attempt_record["scenario_before"] = parsed.scenario_before
                 attempt_record["scenario_after"] = parsed.scenario_after
+                attempt_record["behavior_changes"] = list(parsed.behavior_changes)
+                summary["behavior_changes"] = list(parsed.behavior_changes)
                 attempt_record["model_fix_type"] = parsed.fix_type
 
                 model_fix_type = normalize_fix_type(parsed.fix_type)

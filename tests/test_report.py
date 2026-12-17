@@ -271,7 +271,7 @@ def test_report_shows_known_flaky_full_suite_without_failed_label() -> None:
     assert "after fix: flaky (3/5 passed); baseline: pass (5/5 passed)" in report
 
 
-def test_report_warns_for_masked_failure_path() -> None:
+def test_report_guardrail_for_earlier_masked_attempt() -> None:
     summary = make_summary()
     summary["masks_failure_path"] = True
     summary["attempts"][0]["masks_failure_path"] = True
@@ -279,9 +279,45 @@ def test_report_warns_for_masked_failure_path() -> None:
 
     report = render_fix_report(summary)
 
+    assert "**Guardrail:**" in report
+    assert "monkeypatch" in report
+    assert "a retry followed" in report
+    assert "WARNING — failure path masked" not in report
+
+
+def test_report_strong_warning_when_final_attempt_is_masked() -> None:
+    summary = make_summary()
+    summary["masks_failure_path"] = True
+    summary["attempts"][1]["masks_failure_path"] = True
+    summary["attempts"][1]["mask_terms"] = ["monkeypatch"]
+
+    report = render_fix_report(summary)
+
     assert "WARNING — failure path masked" in report
     assert "masks_failure_path: true" in report
-    assert "attempt 1: monkeypatch" in report
+    assert "monkeypatch" in report
+
+
+def test_report_shows_behavior_changes_and_caps_confidence() -> None:
+    summary = make_summary(fix_type="app fix")
+    summary["attempts"][1]["behavior_changes"] = [
+        "get() on a cache miss is no longer slow"
+    ]
+
+    report = render_fix_report(summary)
+
+    assert "behavior_changes" in report
+    assert "get() on a cache miss is no longer slow" in report
+    assert "Review warning (`behavior_changes`)" in report
+    assert "**Confidence:** Medium confidence" in report
+    assert "capped at Medium because behavior_changes is not empty" in report
+
+
+def test_report_summary_has_time_line() -> None:
+    summary = make_summary()
+    report = render_fix_report(summary)
+
+    assert "**Time:** total LLM 2.47s; verification wall 0.00s; total elapsed 28.00s" in report
 
 
 def test_report_warns_when_patch_modifies_assertion() -> None:

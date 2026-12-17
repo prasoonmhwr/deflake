@@ -221,8 +221,21 @@ def open_pull_request(
             )
         base_ref = "FETCH_HEAD"
 
+    compare_base = base_ref
+    summary_base_commit = summary.get("base_commit")
+    if isinstance(summary_base_commit, str) and summary_base_commit:
+        base_probe = subprocess.run(
+            [git, "cat-file", "-e", f"{summary_base_commit}^{{commit}}"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if base_probe.returncode == 0:
+            compare_base = summary_base_commit
+
     ahead = subprocess.run(
-        [git, "rev-list", "--count", f"{base_ref}..{branch}"],
+        [git, "rev-list", "--count", f"{compare_base}..{branch}"],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -314,6 +327,7 @@ def open_pull_request(
     return {
         "branch": branch,
         "base": resolved_base,
+        "base_commit": summary.get("base_commit"),
         "report_file": _display_path(report_path, root),
         "title": title,
         "pushed": True,
