@@ -155,24 +155,36 @@ each proposed patch.
    edits validate successfully; backups are saved and the attempt is committed
    to the fix branch in git mode. Any LLM, patch, or edit error records the
    attempt and triggers the next attempt, with the error and current file
-   contents included in the retry prompt.
-6. If a test-change patch adds monkeypatch/mock/patch/seed/freeze, Deflake sets
+   contents included in the retry prompt. Original search/replace edits are
+   kept in `edits.json`.
+6. Patches touching both application and test files are labeled
+   `app fix + test change`, capped at **Medium** confidence, and flagged with
+   the **Needs human review** warning.
+7. If a patch changes any test file, Deflake copies the modified test into a
+   temporary original-code worktree and runs it 5 times against the unfixed
+   application code. The report includes `fails on original code: N/N`; if the
+   modified test passes on the original code, the fix is marked suspect.
+8. If a test-change patch adds monkeypatch/mock/patch/seed/freeze, Deflake sets
    `masks_failure_path: true`, rejects the masked patch, retries once with that
    feedback, and shows a strong warning in the report.
-7. It runs the target test 200 times in Docker using about 8 parallel
+9. It runs the target test 200 times in Docker using about 8 parallel
    containers, printing progress in run order. Verification stops as soon as
    the first failed run proves the attempt is failing. If the target still
    fails, it uses the new failing logs for the next attempt, up to 5 attempts.
-8. Once the target test passes, it runs the full test suite scoped to the
-   target project directory (for example `demo/`) and compares it against a
-   scoped baseline full-suite run. Console logs and report sections are labeled
-   `baseline` vs `after fix`.
-9. Regression gate: whenever a full-suite run has failures, only the failed
-   tests are rerun 5 times and classified as `consistent-fail`, `flaky`, or
-   `pass`. A regression is reported only when a test passed reliably at
-   baseline and is classified `consistent-fail` after the fix. A fix with
-   regressions counts as failed and triggers another attempt. Classifications
-   are shown in the report.
+10. Once the target test passes, it runs the full test suite scoped to the
+    target project directory (for example `demo/`) and compares it against a
+    scoped baseline full-suite run. Console logs and report sections are labeled
+    `baseline` vs `after fix`.
+11. Regression gate: whenever a full-suite run has failures, only the failed
+    tests are rerun 5 times and classified as `consistent-fail`, `flaky`, or
+    `pass`. A regression is reported only when a test passed reliably at
+    baseline and is classified `consistent-fail` after the fix. When an
+    after-fix failure is classified `flaky`, the same 5 reruns are also run on
+    the baseline worktree and both results are shown. A fix with regressions
+    counts as failed and triggers another attempt. Classifications are shown in
+    the report.
+12. The report diff is generated with `git diff` from the base commit to the
+    fix commit, rather than rendering search/replace blocks.
 
 The command prints a JSON summary containing `success`, `fixed`, `branch`,
 `failure_rate`, `initial_failure_rate`, `report_file`, `full_suite`, parallel
@@ -188,11 +200,14 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 `report_file` in the JSON summary). The report contains:
 
 - The isolated branch name (`deflake/<test-name>-<timestamp>-<run-id>`)
-- The diagnosis and fix type (`app fix` or `test change`) from the successful
-  or final patch attempt, with a **Needs human review** warning for test changes
-- `scenario_before` / `scenario_after` comparison: if they differ for a test
-  change, the report adds **Test now covers a narrower scenario** with both
-  scenarios
+- The diagnosis and fix type (`app fix`, `test change`, or
+  `app fix + test change`) from the successful or final patch attempt, with a
+  **Needs human review** warning for test changes and mixed app/test changes
+- `scenario_before` and `scenario_after` shown in the report; if they differ
+  for a test change, the report also adds **Test now covers a narrower
+  scenario**
+- `fails on original code: N/N` when a test file changes, plus a **Suspect
+  fix** warning if the modified test passes on the original unfixed code
 - An **Assertion modified** warning if the patch changes an assert line or
   loosens a numeric threshold
 - A strong **WARNING — failure path masked** block if any attempt has
@@ -200,10 +215,12 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 - A review warning and a **Medium** confidence cap when an app patch has
   `removes_work: true` (net-deleting lines mentioning sleep, delay, retry,
   wait, or timeout)
-- The applied search/replace edits, or `Proposed patch (not applied)` with the
-  edit error when an edit failed (the error is kept out of the diagnosis field)
+- The unified diff from the base commit to the fix commit, or `Proposed patch
+  (not applied)` with the edit error when an edit failed (the error is kept out
+  of the diagnosis field; raw edits remain in `edits.json`)
 - Separate `baseline` and `after fix` full-suite results with their scope,
-  failed tests, regressions, 5-run failure classifications, and log paths
+  failed tests, regressions, 5-run failure classifications, and log paths;
+  flaky after-fix failures show both after-fix and baseline rerun results
 - `Full suite: N known-flaky test(s), no regressions` when failures are
   classified as flaky; `failed` is reserved for real regressions
 - Before and after failure rates with failed/run counts (for example,

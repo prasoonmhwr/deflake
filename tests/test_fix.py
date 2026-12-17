@@ -4,7 +4,11 @@ import subprocess
 from pathlib import Path
 
 from deflake.cli import main
-from deflake.fixer import classify_failed_tests, resolve_full_suite_scope
+from deflake.fixer import (
+    _full_suite_with_regressions,
+    classify_failed_tests,
+    resolve_full_suite_scope,
+)
 from deflake.isolation import branch_name_for_target
 from deflake.llm import LLMResponse, parse_patch_response
 from deflake.patch import PatchError, apply_edits
@@ -185,9 +189,9 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     assert "**Result:** passed" in report
     assert "The flag is still broken." in report
     assert "## Diff" in report
-    assert "Search:" in report
-    assert "Replace:" in report
-    assert "FIXED = True" in report
+    assert "--- a/test_demo.py" in report
+    assert "+FIXED = True" in report
+    assert "Search:" not in report
     assert "## Initial failure excerpt" in report
     assert "E       assert BROKEN" in report
     assert "**Confidence:**" in report
@@ -200,7 +204,7 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     assert str(tmp_path) not in report
 
 
-def test_fix_retries_after_patch_error_and_reports_failure_rate(
+def test_fix_retry_prompt_includes_edit_error_and_current_file_contents(
     tmp_path, monkeypatch, capsys
 ) -> None:
     project, test_file = make_project(tmp_path)
@@ -261,6 +265,12 @@ def test_fix_retries_after_patch_error_and_reports_failure_rate(
     assert "not found" in calls[1]
     assert "BROKEN = True" in calls[1]
     assert "## test_demo.py" in calls[1]
+    second_prompt = (
+        Path(summary["output_dir"]) / "attempt-02" / "prompt.txt"
+    ).read_text(encoding="utf-8")
+    assert "search snippet not found" in second_prompt
+    assert "BROKEN = True" in second_prompt
+    assert "## test_demo.py" in second_prompt
     report = Path(summary["report_file"]).read_text(encoding="utf-8")
     assert summary["attempts"][0]["error"] in report
     assert "not found" in report
@@ -458,6 +468,77 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
     assert "test_demo.py::test_other" in report
     assert "Failure classification (5 reruns)" in report
     assert "consistent-fail (0/5 passed)" in report
+    assert "diff --git a/test_demo.py b/test_demo.py" in report
+    assert "Search:" not in report
+    attempt_two_dir = Path(summary["output_dir"]) / "attempt-02"
+    assert (attempt_two_dir / "edits.json").is_file()
+
+
+def test_fix_mixed_change_checks_original_code_and_shows_scenarios(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    app_file = project / "app.py"
+    test_file = project / "test_demo.py"
+    old_app = "BROKEN = True\n"
+    new_app = "BROKEN = True\nFIXED = True\n"
+    old_test = "from app import BROKEN\n\ndef test_flaky():\n    assert BROKEN\n"
+    new_test = "from app import BROKEN, FIXED\n\ndef test_flaky():\n    assert BROKEN and FIXED\n"
+    app_file.write_text(old_app, encoding="utf-8")
+    test_file.write_text(old_test, encoding="utf-8")
+    install_fake_docker(tmp_path / "bin", monkeypatch, app_file)
+    edits = [
+        make_edit("app.py", old_app, new_app),
+        make_edit("test_demo.py", old_test, new_test),
+    ]
+
+    def fake_generate(system_prompt, user_prompt, config):
+        return json.dumps(
+            {
+                "diagnosis": "The app lacks the fixed flag and the test is updated.",
+                "fix_type": "app fix",
+                "scenario_before": "original scenario",
+                "scenario_after": "updated scenario",
+                "edits": edits,
+            }
+        )
+
+    monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
+
+    exit_code = main(
+        [
+            "fix",
+            str(test_file),
+            "test_flaky",
+            "--runs",
+            "2",
+            "--attempts",
+            "1",
+            "--initial-runs",
+            "1",
+            "--quiet",
+            "--output-dir",
+            str(tmp_path / "fixes"),
+        ]
+    )
+
+    assert exit_code == 0
+    summary = json.loads(capsys.readouterr().out)
+    attempt = summary["attempts"][0]
+    assert attempt["fix_type"] == "app fix + test change"
+    assert attempt["original_code_check"]["fails_on_original"] == "5/5"
+    assert attempt["fix_suspect"] is False
+
+    report = Path(summary["report_file"]).read_text(encoding="utf-8")
+    assert "**Fix type:** app fix + test change" in report
+    assert "**Needs human review:**" in report
+    assert "fails on original code: 5/5" in report
+    assert "- **scenario_before:** original scenario" in report
+    assert "- **scenario_after:** updated scenario" in report
+    assert "## Diff" in report
+    assert "--- a/app.py" in report
+    assert "Search:" not in report
 
 
 def test_patch_rejects_paths_outside_project(tmp_path) -> None:
@@ -520,6 +601,71 @@ def test_classify_failed_tests_labels_pass_flaky_and_consistent_fail(
     assert classifications["test_pass.py::test_a"]["classification"] == "pass"
     assert classifications["test_flaky.py::test_b"]["classification"] == "flaky"
     assert classifications["test_fail.py::test_c"]["classification"] == "consistent-fail"
+
+
+def test_full_suite_flaky_failure_reruns_baseline_and_shows_both(
+    tmp_path, monkeypatch
+) -> None:
+    test_name = "demo/tests/test_x.py::test_flaky"
+    calls: list[tuple[str, list[str], Path]] = []
+
+    def fake_run_full_suite(**kwargs):
+        return {
+            "passed": False,
+            "failed_tests": [test_name],
+            "scope": kwargs.get("target") or ".",
+            "log_file": str(tmp_path / "after.log"),
+        }
+
+    def fake_classify_failed_tests(
+        project_root,
+        failed_tests,
+        *,
+        output_dir,
+        label,
+        repeats=5,
+        quiet=False,
+    ):
+        calls.append((label, list(failed_tests), Path(project_root)))
+        if label == "after fix":
+            return {
+                test_name: {
+                    "classification": "flaky",
+                    "runs": repeats,
+                    "passed": 3,
+                    "failed": 2,
+                }
+            }
+        return {
+            test_name: {
+                "classification": "pass",
+                "runs": repeats,
+                "passed": 5,
+                "failed": 0,
+            }
+        }
+
+    monkeypatch.setattr("deflake.fixer.run_full_suite", fake_run_full_suite)
+    monkeypatch.setattr(
+        "deflake.fixer.classify_failed_tests", fake_classify_failed_tests
+    )
+
+    result = _full_suite_with_regressions(
+        work_root=tmp_path / "work",
+        baseline_project_root=tmp_path / "baseline",
+        attempt_dir=tmp_path / "attempt",
+        suite_target="demo",
+        baseline={"passed": True, "failed_tests": [], "scope": "demo"},
+        quiet=True,
+    )
+
+    assert result["regressions"] == []
+    info = result["classifications"][test_name]
+    assert info["classification"] == "flaky"
+    assert info["baseline"]["classification"] == "pass"
+    assert info["baseline_passed"] == 5
+    assert [call[0] for call in calls] == ["after fix", "baseline"]
+    assert calls[1][2] == tmp_path / "baseline"
 
 
 def test_fix_scope_resolves_nested_project_directory(tmp_path) -> None:

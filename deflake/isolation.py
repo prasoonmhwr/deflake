@@ -101,6 +101,25 @@ class IsolatedWorkspace:
     worktree_path: Path | None = None
     temp_parent: Path | None = None
     git: str | None = None
+    base_commit: str | None = None
+    cleanup_copy: bool = False
+
+    def diff(self, base_commit: str | None = None, head_commit: str | None = None) -> str:
+        if (
+            self.git is None
+            or self.repo_root is None
+            or not base_commit
+            or not head_commit
+        ):
+            return ""
+        proc = _run_git(
+            self.git,
+            self.repo_root,
+            ["diff", "--no-color", base_commit, head_commit],
+        )
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout.decode("utf-8", errors="replace")
 
     def commit(self, message: str) -> str | None:
         if (
@@ -146,7 +165,7 @@ class IsolatedWorkspace:
 
     def cleanup(self) -> None:
         if (
-            self.mode == "git-worktree"
+            self.mode in ("git-worktree", "git-worktree-detached")
             and self.git is not None
             and self.repo_root is not None
             and self.worktree_path is not None
@@ -158,6 +177,8 @@ class IsolatedWorkspace:
             )
         if self.temp_parent is not None:
             shutil.rmtree(self.temp_parent, ignore_errors=True)
+        if self.mode == "copy" and self.cleanup_copy:
+            shutil.rmtree(self.root, ignore_errors=True)
 
 
 def _copy_ignore(_directory: str, names: list[str]) -> set[str]:
@@ -191,6 +212,10 @@ def create_isolated_workspace(
     repo_root = _git_repo_root(git, project_root) if git else None
 
     if git is not None and repo_root is not None:
+        head = _run_git(git, repo_root, ["rev-parse", "HEAD"])
+        base_commit = (
+            head.stdout.decode("utf-8").strip() if head.returncode == 0 else None
+        )
         branch = _unique_branch_name(git, repo_root, branch_base)
         temp_parent = Path(tempfile.mkdtemp(prefix="deflake-worktree-"))
         worktree_path = temp_parent / "repo"
@@ -219,6 +244,7 @@ def create_isolated_workspace(
                     worktree_path=worktree_path,
                     temp_parent=temp_parent,
                     git=git,
+                    base_commit=base_commit,
                 )
             _run_git(
                 git,
@@ -230,3 +256,64 @@ def create_isolated_workspace(
     copy_root = copy_parent / "isolated-project"
     shutil.copytree(project_root, copy_root, ignore=_copy_ignore)
     return IsolatedWorkspace(root=copy_root, branch=branch_base, mode="copy")
+
+
+def create_original_code_workspace(
+    project_root: Path,
+    *,
+    copy_parent: Path,
+) -> IsolatedWorkspace:
+    """Create a temporary workspace containing the original unfixed project."""
+    project_root = project_root.resolve()
+    git = shutil.which("git")
+    repo_root = _git_repo_root(git, project_root) if git else None
+
+    if git is not None and repo_root is not None:
+        head = _run_git(git, repo_root, ["rev-parse", "HEAD"])
+        base_commit = (
+            head.stdout.decode("utf-8").strip() if head.returncode == 0 else None
+        )
+        temp_parent = Path(tempfile.mkdtemp(prefix="deflake-original-"))
+        worktree_path = temp_parent / "repo"
+        create = _run_git(
+            git,
+            repo_root,
+            ["worktree", "add", "--detach", str(worktree_path), "HEAD"],
+        )
+        if create.returncode == 0:
+            synced = _sync_user_changes(git, repo_root, worktree_path)
+            try:
+                relative_project = project_root.relative_to(repo_root)
+            except ValueError:
+                relative_project = Path(".")
+            work_root = (
+                worktree_path / relative_project
+                if relative_project != Path(".")
+                else worktree_path
+            )
+            if synced and work_root.exists():
+                return IsolatedWorkspace(
+                    root=work_root,
+                    branch="",
+                    mode="git-worktree-detached",
+                    repo_root=repo_root,
+                    worktree_path=worktree_path,
+                    temp_parent=temp_parent,
+                    git=git,
+                    base_commit=base_commit,
+                )
+            _run_git(
+                git,
+                repo_root,
+                ["worktree", "remove", "--force", str(worktree_path)],
+            )
+        shutil.rmtree(temp_parent, ignore_errors=True)
+
+    copy_root = copy_parent / f"original-code-{uuid.uuid4().hex[:8]}"
+    shutil.copytree(project_root, copy_root, ignore=_copy_ignore)
+    return IsolatedWorkspace(
+        root=copy_root,
+        branch="",
+        mode="copy",
+        cleanup_copy=True,
+    )

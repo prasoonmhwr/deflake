@@ -22,6 +22,13 @@ def make_summary(*, fix_type="app fix") -> dict:
         "output_dir": "/abs/project/.deflake/fixes/fix-1",
         "summary_file": "/abs/project/.deflake/fixes/fix-1/summary.json",
         "report_file": "/abs/project/.deflake/fixes/fix-1/report.md",
+        "diff": (
+            "--- a/demo/app.py\n"
+            "+++ b/demo/app.py\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+        ),
         "attempts": [
             {
                 "attempt": 1,
@@ -88,6 +95,10 @@ def test_report_shows_failed_counts_fix_type_metadata_and_relative_paths() -> No
     assert "**After failure rate:** 0.0% (0/200 failed)" in report
     assert "Needs human review" not in report
     assert "boom: edit did not apply" in report
+    assert "## Diff" in report
+    assert "```diff" in report
+    assert "-old" in report and "+new" in report
+    assert "Search:" not in report
     assert "auto (served: glm-5p3)" in report
     assert "1.23s" in report
     assert "100 / 50 / 150" in report
@@ -163,8 +174,45 @@ def test_report_warns_when_test_change_narrows_scenario() -> None:
 
     assert "**Needs human review:**" in report
     assert "Test now covers a narrower scenario" in report
-    assert "cache hits and cache misses" in report
-    assert "cache hits only" in report
+    assert "- **scenario_before:** cache hits and cache misses" in report
+    assert "- **scenario_after:** cache hits only" in report
+
+
+def test_report_labels_mixed_app_and_test_change_and_caps_confidence() -> None:
+    summary = make_summary(fix_type="app fix + test change")
+
+    report = render_fix_report(summary)
+
+    assert "**Fix type:** app fix + test change" in report
+    assert "**Needs human review:**" in report
+    assert "**Confidence:** Medium confidence" in report
+    assert "capped at Medium for test changes" in report
+
+
+def test_report_shows_original_code_check_and_suspect_warning() -> None:
+    summary = make_summary(fix_type="test change")
+    summary["attempts"][1]["scenario_before"] = "before"
+    summary["attempts"][1]["scenario_after"] = "after"
+    summary["attempts"][1]["original_code_check"] = {
+        "runs": 5,
+        "failed": 5,
+        "passed": 0,
+        "fails_on_original": "5/5",
+        "fix_suspect": False,
+    }
+
+    report = render_fix_report(summary)
+    assert "fails on original code: 5/5" in report
+    assert "Suspect fix" not in report
+
+    summary["attempts"][1]["original_code_check"]["fails_on_original"] = "0/5"
+    summary["attempts"][1]["original_code_check"]["failed"] = 0
+    summary["attempts"][1]["original_code_check"]["passed"] = 5
+    summary["attempts"][1]["original_code_check"]["fix_suspect"] = True
+    summary["attempts"][1]["fix_suspect"] = True
+    report = render_fix_report(summary)
+    assert "fails on original code: 0/5" in report
+    assert "**Suspect fix:**" in report
 
 
 def test_report_does_not_warn_when_scenarios_match() -> None:
@@ -202,6 +250,12 @@ def test_report_shows_known_flaky_full_suite_without_failed_label() -> None:
                 "runs": 5,
                 "passed": 3,
                 "failed": 2,
+                "baseline": {
+                    "classification": "pass",
+                    "runs": 5,
+                    "passed": 5,
+                    "failed": 0,
+                },
             }
         },
         "scope": "demo",
@@ -214,6 +268,7 @@ def test_report_shows_known_flaky_full_suite_without_failed_label() -> None:
     )
     assert "**after fix full suite:** failed" not in report
     assert "**after fix full suite:** Full suite: 1 known-flaky test(s), no regressions" in report
+    assert "after fix: flaky (3/5 passed); baseline: pass (5/5 passed)" in report
 
 
 def test_report_warns_for_masked_failure_path() -> None:

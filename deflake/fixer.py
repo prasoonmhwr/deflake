@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
 import json
 import re
+import shutil
 import sys
 import time
 import uuid
@@ -11,7 +13,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from deflake.isolation import create_isolated_workspace
+from deflake.isolation import create_isolated_workspace, create_original_code_workspace
 from deflake.llm import LLMConfig, LLMError, generate_patch, parse_patch_result
 from deflake.patch import (
     PatchError,
@@ -37,6 +39,14 @@ MAX_SOURCE_CHARS = 120_000
 MAX_PREVIOUS_PATCH_CHARS = 8_000
 APP_FIX = "app fix"
 TEST_CHANGE = "test change"
+APP_AND_TEST_CHANGE = "app fix + test change"
+
+
+def _is_test_change_type(fix_type: str | None) -> bool:
+    return isinstance(fix_type, str) and fix_type.strip().lower() in (
+        TEST_CHANGE,
+        APP_AND_TEST_CHANGE,
+    )
 
 SYSTEM_PROMPT = """\
 You are an expert software engineer diagnosing and fixing flaky tests.
@@ -92,6 +102,14 @@ def normalize_fix_type(value: str | None) -> str | None:
     }:
         return TEST_CHANGE
     if normalized in {
+        "app fix test change",
+        "app fix + test change",
+        "app and test change",
+        "both",
+        "mixed",
+    }:
+        return APP_AND_TEST_CHANGE
+    if normalized in {
         "app fix",
         "application fix",
         "code fix",
@@ -108,20 +126,23 @@ def normalize_fix_type(value: str | None) -> str | None:
 
 
 def assess_patch_masking(
-    patch_text: str,
+    edits: object,
     fix_type: str | None,
 ) -> dict[str, object]:
-    if not isinstance(fix_type, str) or fix_type.strip().lower() != TEST_CHANGE:
+    if not _is_test_change_type(fix_type):
         return {"masks_failure_path": False, "mask_terms": []}
-    mask_terms = patch_adds_masking(patch_text)
+    mask_terms = patch_adds_masking(edits)
     return {
         "masks_failure_path": bool(mask_terms),
         "mask_terms": mask_terms,
     }
 
 
-def assess_patch_work(patch_text: str, fix_type: str | None) -> dict[str, object]:
-    if not isinstance(fix_type, str) or fix_type.strip().lower() != APP_FIX:
+def assess_patch_work(edits: object, fix_type: str | None) -> dict[str, object]:
+    if not isinstance(fix_type, str) or fix_type.strip().lower() not in (
+        APP_FIX,
+        APP_AND_TEST_CHANGE,
+    ):
         return {
             "removes_work": False,
             "removed_work_lines": 0,
@@ -129,7 +150,7 @@ def assess_patch_work(patch_text: str, fix_type: str | None) -> dict[str, object
             "net_deleted_work_lines": 0,
             "work_terms": [],
         }
-    return patch_work_removal(patch_text)
+    return patch_work_removal(edits)
 
 
 def is_test_file(relative_path: str) -> bool:
@@ -680,6 +701,7 @@ def _baseline_reliable(
 def _full_suite_with_regressions(
     *,
     work_root: Path,
+    baseline_project_root: Path,
     attempt_dir: Path,
     suite_target: str | None,
     baseline: dict[str, object] | None,
@@ -711,6 +733,23 @@ def _full_suite_with_regressions(
         full_suite["classifications"] = classifications
         for test_name in post_failed:
             info = classifications.get(test_name, {})
+            if info.get("classification") == "flaky":
+                baseline_flaky = classify_failed_tests(
+                    baseline_project_root,
+                    [test_name],
+                    output_dir=attempt_dir / "baseline-flaky-classification",
+                    label="baseline",
+                    quiet=quiet,
+                )
+                baseline_info = baseline_flaky.get(test_name)
+                if isinstance(baseline_info, dict):
+                    info["baseline"] = baseline_info
+                    info["baseline_classification"] = baseline_info.get(
+                        "classification"
+                    )
+                    info["baseline_passed"] = baseline_info.get("passed")
+                    info["baseline_runs"] = baseline_info.get("runs")
+                continue
             if info.get("classification") != "consistent-fail":
                 continue
             if _baseline_reliable(test_name, baseline):
@@ -729,6 +768,92 @@ def _full_suite_with_regressions(
     full_suite["baseline_scope"] = baseline.get("scope") if baseline else None
     full_suite["regressions"] = regressions
     return full_suite
+
+
+def _copy_unified_diff(
+    original_root: Path,
+    work_root: Path,
+    relative_files: list[str],
+) -> str:
+    chunks: list[str] = []
+    for relative in sorted(relative_files):
+        old_path = original_root / relative
+        new_path = work_root / relative
+        try:
+            old_text = old_path.read_text(encoding="utf-8", errors="replace") if old_path.is_file() else ""
+            new_text = new_path.read_text(encoding="utf-8", errors="replace") if new_path.is_file() else ""
+        except OSError:
+            continue
+        if old_text == new_text:
+            continue
+        chunks.append(
+            "".join(
+                difflib.unified_diff(
+                    old_text.splitlines(True),
+                    new_text.splitlines(True),
+                    fromfile=f"a/{relative}",
+                    tofile=f"b/{relative}",
+                )
+            )
+        )
+    return "".join(chunks)
+
+
+def _run_original_code_check(
+    *,
+    original_project_root: Path,
+    work_root: Path,
+    attempt_dir: Path,
+    changed_files: list[str],
+    target: str,
+    path_arg: str,
+    test_arg: str,
+    quiet: bool,
+) -> dict[str, object] | None:
+    test_files = [path for path in changed_files if is_test_file(path)]
+    if not test_files:
+        return None
+    original_workspace = create_original_code_workspace(
+        original_project_root,
+        copy_parent=attempt_dir,
+    )
+    try:
+        for relative in test_files:
+            source = work_root / relative
+            destination = original_workspace.root / relative
+            if source.is_file():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+        result = collect_runs(
+            project_root=original_workspace.root,
+            target=target,
+            path=path_arg,
+            test=test_arg,
+            runs=5,
+            output_dir=attempt_dir / "original-code-check",
+            quiet=quiet,
+        )
+        runs = int(result.get("runs", 5))
+        failed = int(result.get("failed", 0))
+        passed = int(result.get("passed", 0))
+        fix_suspect = failed < runs
+        check: dict[str, object] = {
+            "runs": runs,
+            "failed": failed,
+            "passed": passed,
+            "fails_on_original": f"{failed}/{runs}",
+            "fix_suspect": fix_suspect,
+        }
+        if not quiet:
+            suffix = " (fix suspect: modified test passed on original code)" if fix_suspect else ""
+            print(
+                f"fails on original code: {failed}/{runs}{suffix}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return check
+    finally:
+        original_workspace.cleanup()
 
 
 def _verification_record(summary: dict[str, object]) -> dict[str, object]:
@@ -810,6 +935,11 @@ def fix_test(
         "regressions": [],
         "masks_failure_path": False,
         "removes_work": False,
+        "base_commit": None,
+        "fix_commit": None,
+        "diff": None,
+        "fix_suspect": False,
+        "original_code_check": None,
         "logs_source": str(logs_path) if logs_path is not None else "initial_run",
         "output_dir": str(fix_dir),
         "summary_file": str(summary_path),
@@ -921,6 +1051,7 @@ def fix_test(
     work_root = workspace.root
     summary["branch"] = workspace.branch
     summary["isolation"] = workspace.mode
+    summary["base_commit"] = workspace.base_commit
     suite_target, suite_scope = resolve_full_suite_scope(project_root, target)
     summary["suite_scope"] = suite_scope
     baseline_full_suite = run_full_suite(
@@ -956,6 +1087,7 @@ def fix_test(
         attempt_limit = max_attempts
         mask_retry_granted = False
         attempt_number = 0
+        all_changed_files: set[str] = set()
         while attempt_number < attempt_limit:
             attempt_number += 1
             attempt_started = time.monotonic()
@@ -985,6 +1117,8 @@ def fix_test(
                 "changed_files": [],
                 "error": None,
                 "edit_failed": False,
+                "original_code_check": None,
+                "fix_suspect": False,
                 "verification": None,
                 "full_suite": None,
                 "success": False,
@@ -1105,7 +1239,12 @@ def fix_test(
                 planned_files = patch_paths(edits)
                 final_fix_type = model_fix_type
                 fix_type_source = "model" if model_fix_type is not None else None
-                if planned_files and all(is_test_file(path) for path in planned_files):
+                test_files = [path for path in planned_files if is_test_file(path)]
+                app_files = [path for path in planned_files if not is_test_file(path)]
+                if test_files and app_files:
+                    final_fix_type = APP_AND_TEST_CHANGE
+                    fix_type_source = "patch_inspection"
+                elif test_files:
                     if model_fix_type != TEST_CHANGE:
                         fix_type_source = "patch_inspection"
                     final_fix_type = TEST_CHANGE
@@ -1165,12 +1304,46 @@ def fix_test(
                     backup_dir=attempt_dir / "backup",
                 )
                 attempt_record["changed_files"] = changed_files
+                all_changed_files.update(changed_files)
                 attempt_record["assertion_modified"] = patch_modifies_assertion(edits)
 
                 commit_line = " ".join((diagnosis or target).split())[:120]
-                attempt_record["commit"] = workspace.commit(
+                commit = workspace.commit(
                     f"deflake attempt {attempt_number}: {commit_line}"
                 )
+                attempt_record["commit"] = commit
+                if commit:
+                    summary["fix_commit"] = commit
+                    summary["diff"] = workspace.diff(
+                        workspace.base_commit,
+                        commit,
+                    )
+                elif workspace.mode == "copy":
+                    summary["diff"] = _copy_unified_diff(
+                        project_root,
+                        work_root,
+                        sorted(all_changed_files),
+                    )
+
+                if any(is_test_file(path) for path in changed_files):
+                    original_check = _run_original_code_check(
+                        original_project_root=project_root,
+                        work_root=work_root,
+                        attempt_dir=attempt_dir,
+                        changed_files=changed_files,
+                        target=target,
+                        path_arg=path_arg,
+                        test_arg=test_arg,
+                        quiet=quiet,
+                    )
+                    if original_check is not None:
+                        attempt_record["original_code_check"] = original_check
+                        attempt_record["fix_suspect"] = bool(
+                            original_check.get("fix_suspect")
+                        )
+                        summary["original_code_check"] = original_check
+                        if attempt_record["fix_suspect"]:
+                            summary["fix_suspect"] = True
             except (LLMError, PatchError) as exc:
                 error_message = str(exc)
                 attempt_record["error"] = error_message
@@ -1248,6 +1421,7 @@ def fix_test(
                     )
                 full_suite = _full_suite_with_regressions(
                     work_root=work_root,
+                    baseline_project_root=project_root,
                     attempt_dir=attempt_dir,
                     suite_target=suite_target,
                     baseline=summary.get("baseline_full_suite"),  # type: ignore[arg-type]

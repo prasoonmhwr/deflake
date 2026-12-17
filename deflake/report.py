@@ -83,7 +83,11 @@ def _fix_type_for(attempt: dict[str, Any] | None) -> tuple[str, str | None]:
             else []
         )
     if changed_paths:
-        if all(_is_test_path(path) for path in changed_paths):
+        test_paths = [path for path in changed_paths if _is_test_path(path)]
+        app_paths = [path for path in changed_paths if not _is_test_path(path)]
+        if test_paths and app_paths:
+            return "app fix + test change", "patch_inspection"
+        if test_paths:
             return "test change", "patch_inspection"
         return "app fix", "inferred"
     return "unknown", None
@@ -173,6 +177,21 @@ def _full_suite_status(attempt: dict[str, Any]) -> str:
         ):
             return "Known-flaky"
     return "No regressions"
+
+
+def _classification_summary(info: dict[str, Any]) -> str:
+    after_text = (
+        f"{info.get('classification', 'unknown')} "
+        f"({info.get('passed', 0)}/{info.get('runs', 5)} passed)"
+    )
+    baseline = info.get("baseline")
+    if isinstance(baseline, dict):
+        return (
+            f"after fix: {after_text}; baseline: "
+            f"{baseline.get('classification', 'unknown')} "
+            f"({baseline.get('passed', 0)}/{baseline.get('runs', 5)} passed)"
+        )
+    return after_text
 
 
 def _suite_scope_text(record: dict[str, Any] | None, summary: dict[str, Any]) -> str:
@@ -277,7 +296,10 @@ def _confidence_assessment(
         level = "Low"
 
     cap_reasons: list[str] = []
-    if fix_type.lower() == "test change" and level == "High":
+    if (
+        fix_type.lower() in ("test change", "app fix + test change")
+        and level == "High"
+    ):
         level = "Medium"
         cap_reasons.append("capped at Medium for test changes")
     if removes_work and level == "High":
@@ -503,7 +525,13 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     assertion_modified = False
     edit_failed = False
     edit_error = ""
+    scenario_before = ""
+    scenario_after = ""
     if primary is not None:
+        if isinstance(primary.get("scenario_before"), str):
+            scenario_before = " ".join(primary["scenario_before"].split())
+        if isinstance(primary.get("scenario_after"), str):
+            scenario_after = " ".join(primary["scenario_after"].split())
         if isinstance(primary.get("diagnosis"), str):
             diagnosis = primary["diagnosis"].strip()
         if isinstance(primary.get("error"), str):
@@ -523,6 +551,17 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             except Exception:
                 assertion_modified = False
 
+    original_check: dict[str, Any] | None = None
+    if primary is not None and isinstance(primary.get("original_code_check"), dict):
+        original_check = primary["original_code_check"]
+    elif isinstance(summary.get("original_code_check"), dict):
+        original_check = summary["original_code_check"]
+    fix_suspect = bool(summary.get("fix_suspect"))
+    if isinstance(original_check, dict) and original_check.get("fix_suspect"):
+        fix_suspect = True
+    if primary is not None and primary.get("fix_suspect"):
+        fix_suspect = True
+
     lines: list[str] = [
         "# Deflake Fix Report",
         "",
@@ -541,13 +580,24 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         f"- **Confidence:** {confidence_note}",
         f"- **Rule of three upper bound:** {rule_of_three_text}",
     ]
+    if scenario_before:
+        lines.append(f"- **scenario_before:** {scenario_before}")
+    if scenario_after:
+        lines.append(f"- **scenario_after:** {scenario_after}")
+    if isinstance(original_check, dict):
+        fails_text = original_check.get("fails_on_original")
+        if not isinstance(fails_text, str):
+            fails_text = f"{original_check.get('failed', 0)}/{original_check.get('runs', 5)}"
+        lines.append(
+            f"- **Original-code check:** fails on original code: {fails_text}"
+        )
     if changed_files:
         lines.append(
             "- **Changed files:** "
             + ", ".join(_inline_code(path) for path in changed_files)
         )
 
-    if fix_type.lower() == "test change":
+    if fix_type.lower() in ("test change", "app fix + test change"):
         lines.extend(
             [
                 "",
@@ -608,15 +658,8 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             ]
         )
 
-    scenario_before = ""
-    scenario_after = ""
-    if primary is not None:
-        if isinstance(primary.get("scenario_before"), str):
-            scenario_before = " ".join(primary["scenario_before"].split())
-        if isinstance(primary.get("scenario_after"), str):
-            scenario_after = " ".join(primary["scenario_after"].split())
     if (
-        fix_type.lower() == "test change"
+        fix_type.lower() in ("test change", "app fix + test change")
         and scenario_before
         and scenario_after
         and scenario_before != scenario_after
@@ -626,6 +669,22 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 "",
                 "> **Test now covers a narrower scenario:** "
                 f"Before: {scenario_before} After: {scenario_after}",
+            ]
+        )
+
+    if fix_suspect:
+        fails_text = (
+            str(original_check.get("fails_on_original"))
+            if isinstance(original_check, dict)
+            and original_check.get("fails_on_original") is not None
+            else "unknown"
+        )
+        lines.extend(
+            [
+                "",
+                "> **Suspect fix:** fails on original code: "
+                f"{fails_text}. The modified test passed on the original unfixed "
+                "code, so it may no longer detect the bug. Review this fix carefully.",
             ]
         )
 
@@ -647,33 +706,20 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         "## Proposed patch (not applied)" if edit_failed else "## Diff"
     )
     lines.extend(["", patch_heading, ""])
-    if edit_failed and edit_error:
-        lines.extend([f"**Edit error:** {edit_error}", ""])
-    if primary_edits:
-        for index, edit in enumerate(primary_edits, start=1):
-            edit_file = _relative_path(str(edit.get("file", "")), project_root)
-            lines.append(f"### Edit {index}: {_inline_code(edit_file)}")
-            search = str(edit.get("search", ""))
-            replace = str(edit.get("replace", ""))
-            search_fence = "````" if "```" in search else "```"
-            replace_fence = "````" if "```" in replace else "```"
-            lines.extend(
-                [
-                    "Search:",
-                    f"{search_fence}text",
-                    search.rstrip(),
-                    search_fence,
-                    "Replace:",
-                    f"{replace_fence}text",
-                    replace.rstrip(),
-                    replace_fence,
-                    "",
-                ]
-            )
-        if lines and lines[-1] == "":
-            lines.pop()
+    if edit_failed:
+        if edit_error:
+            lines.extend([f"**Edit error:** {edit_error}", ""])
+        lines.append(
+            "No fix commit was created because the edit failed; see `edits.json` "
+            "in the attempt directory."
+        )
     else:
-        lines.append("No edits were produced.")
+        diff_text = summary.get("diff")
+        if isinstance(diff_text, str) and diff_text.strip():
+            fence = "````" if "```" in diff_text else "```"
+            lines.extend([f"{fence}diff", diff_text.rstrip(), fence])
+        else:
+            lines.append("No diff was produced.")
 
     lines.extend(["", "## Full suite", ""])
 
@@ -721,12 +767,9 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 info = classifications[test_name]
                 if not isinstance(info, dict):
                     continue
-                passed = info.get("passed", 0)
-                runs = info.get("runs", 5)
                 lines.append(
                     f"  - {_inline_code(str(test_name))}: "
-                    f"{info.get('classification', 'unknown')} "
-                    f"({passed}/{runs} passed)"
+                    f"{_classification_summary(info)}"
                 )
         log_file = record.get("log_file")
         if isinstance(log_file, str) and log_file:
@@ -753,9 +796,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             if not isinstance(info, dict):
                 continue
             entries.append(
-                f"{_inline_code(str(test_name))}: "
-                f"{info.get('classification', 'unknown')} "
-                f"({info.get('passed', 0)}/{info.get('runs', 5)} passed)"
+                f"{_inline_code(str(test_name))}: {_classification_summary(info)}"
             )
         if entries:
             attempt_classification_lines.append(
