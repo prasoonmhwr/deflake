@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 from deflake.cli import main
-from deflake.fixer import resolve_full_suite_scope
+from deflake.fixer import classify_failed_tests, resolve_full_suite_scope
 from deflake.llm import LLMResponse, parse_patch_response
 from deflake.patch import PatchError, apply_patch
 
@@ -37,6 +37,9 @@ def install_fake_docker(bin_dir: Path, monkeypatch, flaky_file: Path) -> None:
         "    contents = (Path(source) / relative).read_text()\n"
         "    target = args[-1] if args[-1] != '-q' else None\n"
         "    if target is not None:\n"
+        "        if 'test_other' in target and 'REGRESSION = True' in contents:\n"
+        "            print('FAILED test_demo.py::test_other')\n"
+        "            sys.exit(1)\n"
         "        if 'FIXED = True' in contents:\n"
         "            print('1 passed')\n"
         "            sys.exit(0)\n"
@@ -374,6 +377,12 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
     assert first["verification"]["failed"] == 0
     assert first["full_suite"]["passed"] is False
     assert first["full_suite"]["regressions"] == ["test_demo.py::test_other"]
+    assert (
+        first["full_suite"]["classifications"]["test_demo.py::test_other"][
+            "classification"
+        ]
+        == "consistent-fail"
+    )
     assert first["success"] is False
     assert first["commit"]
     assert second["verification"]["failed"] == 0
@@ -426,6 +435,8 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
     assert "Failed: regression" in report
     assert "Regressed" in report
     assert "test_demo.py::test_other" in report
+    assert "Failure classification (5 reruns)" in report
+    assert "consistent-fail (0/5 passed)" in report
 
 
 def test_patch_rejects_paths_outside_project(tmp_path) -> None:
@@ -444,6 +455,39 @@ def test_patch_rejects_paths_outside_project(tmp_path) -> None:
         assert "parent-directory" in str(exc)
     else:
         raise AssertionError("expected patch to be rejected")
+
+
+def test_classify_failed_tests_labels_pass_flaky_and_consistent_fail(
+    tmp_path, monkeypatch
+) -> None:
+    outcomes = {
+        "test_pass.py::test_a": (5, 0),
+        "test_flaky.py::test_b": (2, 3),
+        "test_fail.py::test_c": (0, 5),
+    }
+
+    def fake_collect_runs(**kwargs):
+        passed, failed = outcomes[kwargs["target"]]
+        return {
+            "passed": passed,
+            "failed": failed,
+            "summary_file": str(tmp_path / "summary.json"),
+            "output_dir": str(tmp_path / "out"),
+        }
+
+    monkeypatch.setattr("deflake.fixer.collect_runs", fake_collect_runs)
+
+    classifications = classify_failed_tests(
+        tmp_path,
+        list(outcomes),
+        output_dir=tmp_path / "out",
+        label="after fix",
+        quiet=True,
+    )
+
+    assert classifications["test_pass.py::test_a"]["classification"] == "pass"
+    assert classifications["test_flaky.py::test_b"]["classification"] == "flaky"
+    assert classifications["test_fail.py::test_c"]["classification"] == "consistent-fail"
 
 
 def test_fix_scope_resolves_nested_project_directory(tmp_path) -> None:

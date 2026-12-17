@@ -40,6 +40,32 @@ def test_collect_runs_prints_progress_in_order(tmp_path, monkeypatch) -> None:
     assert summary["speedup"] > 1
 
 
+def test_collect_runs_stops_early_on_first_failure(tmp_path, monkeypatch) -> None:
+    def fake_subprocess_run(command, **kwargs):
+        return SimpleNamespace(returncode=1, stdout="FAILED test_x\n", stderr="")
+
+    monkeypatch.setattr(runner, "_docker_executable", lambda: "docker")
+    monkeypatch.setattr(runner, "_build_image", lambda *args, **kwargs: "image")
+    monkeypatch.setattr(runner.subprocess, "run", fake_subprocess_run)
+
+    summary = runner.collect_runs(
+        project_root=tmp_path,
+        target="test_demo.py::test_flaky",
+        path="test_demo.py",
+        test="test_flaky",
+        runs=20,
+        output_dir=tmp_path / "runs",
+        quiet=True,
+        max_workers=4,
+        stop_on_failure=True,
+    )
+
+    assert summary["stopped_early"] is True
+    assert summary["completed_runs"] < 20
+    assert summary["failed"] >= 1
+    assert summary["failure_rate"] > 0
+
+
 def test_run_full_suite_scopes_target_and_labels_phase(
     tmp_path, monkeypatch, capsys
 ) -> None:

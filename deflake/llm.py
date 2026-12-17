@@ -66,6 +66,8 @@ class ParsedPatch:
     patch: str
     fix_type: str | None = None
     confidence: str | None = None
+    scenario_before: str | None = None
+    scenario_after: str | None = None
 
 
 def load_llm_config(
@@ -320,6 +322,12 @@ def parse_patch_result(text: str) -> ParsedPatch:
     raw_confidence = data.get("confidence", data.get("confidence_note"))
     if raw_confidence is not None and not isinstance(raw_confidence, str):
         raise LLMError("LLM response 'confidence' must be a string")
+    raw_scenario_before = data.get("scenario_before")
+    if raw_scenario_before is not None and not isinstance(raw_scenario_before, str):
+        raise LLMError("LLM response 'scenario_before' must be a string")
+    raw_scenario_after = data.get("scenario_after")
+    if raw_scenario_after is not None and not isinstance(raw_scenario_after, str):
+        raise LLMError("LLM response 'scenario_after' must be a string")
 
     patch_lines = patch.strip().splitlines()
     if patch_lines and patch_lines[0].strip().startswith("```"):
@@ -339,6 +347,8 @@ def parse_patch_result(text: str) -> ParsedPatch:
         patch=patch,
         fix_type=raw_fix_type.strip() if isinstance(raw_fix_type, str) and raw_fix_type.strip() else None,
         confidence=raw_confidence.strip() if isinstance(raw_confidence, str) and raw_confidence.strip() else None,
+        scenario_before=raw_scenario_before.strip() if isinstance(raw_scenario_before, str) and raw_scenario_before.strip() else None,
+        scenario_after=raw_scenario_after.strip() if isinstance(raw_scenario_after, str) and raw_scenario_after.strip() else None,
     )
 
 

@@ -42,6 +42,8 @@ You are an expert software engineer diagnosing and fixing flaky tests.
 Return ONLY a JSON object with exactly these keys:
   "diagnosis": a concise explanation of the root cause only,
   "fix_type": either "app fix" or "test change",
+  "scenario_before": the scenario the test covered before the fix,
+  "scenario_after": the scenario the test covers after the fix,
   "confidence": a one-line confidence note about the fix,
   "patch": a unified diff that fixes the cause.
 Keep diff hunks, file diffs, and patch-application mechanics out of the
@@ -98,6 +100,19 @@ def normalize_fix_type(value: str | None) -> str | None:
     if "app" in normalized or "source" in normalized or "code" in normalized:
         return APP_FIX
     return value.strip()
+
+
+def assess_patch_masking(
+    patch_text: str,
+    fix_type: str | None,
+) -> dict[str, object]:
+    if not isinstance(fix_type, str) or fix_type.strip().lower() != TEST_CHANGE:
+        return {"masks_failure_path": False, "mask_terms": []}
+    mask_terms = patch_adds_masking(patch_text)
+    return {
+        "masks_failure_path": bool(mask_terms),
+        "mask_terms": mask_terms,
+    }
 
 
 def is_test_file(relative_path: str) -> bool:
@@ -560,6 +575,72 @@ def resolve_full_suite_scope(project_root: Path, target: str) -> tuple[str | Non
     return relative, relative.rstrip("/") + "/"
 
 
+def classify_failed_tests(
+    project_root: Path,
+    failed_tests: list[object],
+    *,
+    output_dir: Path,
+    label: str,
+    repeats: int = 5,
+    quiet: bool = False,
+) -> dict[str, dict[str, object]]:
+    classifications: dict[str, dict[str, object]] = {}
+    for index, raw_target in enumerate(failed_tests, start=1):
+        test_target = str(raw_target)
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", test_target).strip("-")[:80]
+        result = collect_runs(
+            project_root=project_root,
+            target=test_target,
+            path=test_target,
+            test=test_target,
+            runs=repeats,
+            output_dir=output_dir / f"{index:02d}-{slug or 'test'}",
+            quiet=quiet,
+        )
+        passed_count = int(result.get("passed", 0))
+        failed_count = int(result.get("failed", 0))
+        if failed_count == 0:
+            classification = "pass"
+        elif passed_count == 0:
+            classification = "consistent-fail"
+        else:
+            classification = "flaky"
+        classifications[test_target] = {
+            "classification": classification,
+            "runs": repeats,
+            "passed": passed_count,
+            "failed": failed_count,
+            "summary_file": result.get("summary_file"),
+            "output_dir": result.get("output_dir"),
+        }
+        if not quiet:
+            print(
+                f"[{label}] classify {test_target}: {classification} "
+                f"({passed_count}/{repeats} passed)",
+                file=sys.stderr,
+                flush=True,
+            )
+    return classifications
+
+
+def _baseline_reliable(
+    test_name: str,
+    baseline: dict[str, object] | None,
+) -> bool:
+    if not isinstance(baseline, dict):
+        return True
+    baseline_failed = {
+        str(item) for item in baseline.get("failed_tests", [])  # type: ignore[union-attr]
+    }
+    if test_name not in baseline_failed:
+        return True
+    classifications = baseline.get("classifications")
+    if not isinstance(classifications, dict):
+        return False
+    info = classifications.get(test_name)
+    return isinstance(info, dict) and info.get("classification") == "pass"
+
+
 def _full_suite_with_regressions(
     *,
     work_root: Path,
@@ -580,14 +661,31 @@ def _full_suite_with_regressions(
         str(item)
         for item in (baseline.get("failed_tests", []) if baseline else [])  # type: ignore[union-attr]
     }
-    if not full_suite.get("passed"):
-        post_failed = {
-            str(item) for item in full_suite.get("failed_tests", [])  # type: ignore[union-attr]
-        }
-        if post_failed:
-            regressions = sorted(post_failed - baseline_failed)
-        else:
-            regressions = ["<full suite failed to run>"]
+    post_failed = [
+        str(item) for item in full_suite.get("failed_tests", [])  # type: ignore[union-attr]
+    ]
+    if post_failed:
+        classifications = classify_failed_tests(
+            work_root,
+            post_failed,
+            output_dir=attempt_dir / "full-suite-classification",
+            label="after fix",
+            quiet=quiet,
+        )
+        full_suite["classifications"] = classifications
+        for test_name in post_failed:
+            info = classifications.get(test_name, {})
+            if info.get("classification") != "consistent-fail":
+                continue
+            if _baseline_reliable(test_name, baseline):
+                regressions.append(test_name)
+        regressions = sorted(set(regressions))
+    elif not full_suite.get("passed"):
+        full_suite["classifications"] = {}
+        regressions = ["<full suite failed to run>"]
+    else:
+        full_suite["classifications"] = {}
+
     full_suite["baseline_passed"] = baseline.get("passed") if baseline else None
     full_suite["baseline_exit_code"] = baseline.get("exit_code") if baseline else None
     full_suite["baseline_failed_tests"] = sorted(baseline_failed)
@@ -610,6 +708,8 @@ def _verification_record(summary: dict[str, object]) -> dict[str, object]:
         "failure_rate": summary.get("failure_rate"),
         "failure_percentage": summary.get("failure_percentage"),
         "workers": summary.get("workers"),
+        "completed_runs": summary.get("completed_runs"),
+        "stopped_early": summary.get("stopped_early"),
         "wall_seconds": summary.get("wall_seconds"),
         "sum_run_seconds": summary.get("sum_run_seconds"),
         "speedup": summary.get("speedup"),
@@ -792,6 +892,17 @@ def fix_test(
         label="baseline",
         quiet=quiet,
     )
+    baseline_failed = baseline_full_suite.get("failed_tests")
+    if isinstance(baseline_failed, list) and baseline_failed:
+        baseline_full_suite["classifications"] = classify_failed_tests(
+            project_root,
+            baseline_failed,
+            output_dir=fix_dir / "baseline-full-suite-classification",
+            label="baseline",
+            quiet=quiet,
+        )
+    else:
+        baseline_full_suite["classifications"] = {}
     summary["baseline_full_suite"] = baseline_full_suite
     persist_summary()
 
@@ -823,6 +934,8 @@ def fix_test(
                 "model_fix_type": None,
                 "fix_type_source": None,
                 "confidence": None,
+                "scenario_before": None,
+                "scenario_after": None,
                 "assertion_modified": False,
                 "masks_failure_path": False,
                 "mask_terms": [],
@@ -895,6 +1008,8 @@ def fix_test(
                 attempt_record["diagnosis"] = diagnosis
                 attempt_record["patch"] = patch_text or None
                 attempt_record["confidence"] = parsed.confidence
+                attempt_record["scenario_before"] = parsed.scenario_before
+                attempt_record["scenario_after"] = parsed.scenario_after
                 attempt_record["model_fix_type"] = parsed.fix_type
 
                 model_fix_type = normalize_fix_type(parsed.fix_type)
@@ -923,12 +1038,16 @@ def fix_test(
                 attempt_record["fix_type"] = final_fix_type
                 attempt_record["fix_type_source"] = fix_type_source
 
+                masking = assess_patch_masking(patch_text, final_fix_type)
+                raw_mask_terms = masking.get("mask_terms")
                 mask_terms = (
-                    patch_adds_masking(patch_text)
-                    if final_fix_type == TEST_CHANGE
+                    [str(item) for item in raw_mask_terms]
+                    if isinstance(raw_mask_terms, list)
                     else []
                 )
-                attempt_record["masks_failure_path"] = bool(mask_terms)
+                attempt_record["masks_failure_path"] = bool(
+                    masking.get("masks_failure_path")
+                )
                 attempt_record["mask_terms"] = mask_terms
                 if mask_terms:
                     attempt_record["changed_files"] = planned_files
@@ -1008,6 +1127,7 @@ def fix_test(
                 output_dir=attempt_dir / "runs",
                 quiet=quiet,
                 progress=verification_progress,
+                stop_on_failure=True,
             )
             verification_record = _verification_record(verification)
             attempt_record["verification"] = verification_record

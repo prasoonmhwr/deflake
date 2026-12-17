@@ -1,3 +1,4 @@
+from deflake.fixer import assess_patch_masking
 from deflake.patch import apply_patch, patch_modifies_assertion
 
 
@@ -76,3 +77,15 @@ def test_patch_modifies_assertion_detects_loosened_deadline_assignment() -> None
         "+    DEADLINE_SECONDS = 0.08\n"
     )
     assert patch_modifies_assertion(loosened) is True
+
+
+def test_masking_heuristic_flags_monkeypatch_patch() -> None:
+    patch = (
+        "--- a/demo/tests/test_flaky.py\n"
+        "+++ b/demo/tests/test_flaky.py\n"
+        "@@ -20,0 +21,1 @@\n"
+        '+    monkeypatch.setattr("demo.app.random.random", lambda: 1.0)\n'
+    )
+    assessment = assess_patch_masking(patch, "test change")
+    assert assessment["masks_failure_path"] is True
+    assert "monkeypatch" in assessment["mask_terms"]

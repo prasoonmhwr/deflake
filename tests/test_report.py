@@ -141,6 +141,29 @@ def test_report_labels_baseline_and_after_fix_full_suite_scope() -> None:
     assert "/abs/project" not in report
 
 
+def test_report_warns_when_test_change_narrows_scenario() -> None:
+    summary = make_summary(fix_type="test change")
+    summary["attempts"][1]["scenario_before"] = "cache hits and cache misses"
+    summary["attempts"][1]["scenario_after"] = "cache hits only"
+
+    report = render_fix_report(summary)
+
+    assert "**Needs human review:**" in report
+    assert "Test now covers a narrower scenario" in report
+    assert "cache hits and cache misses" in report
+    assert "cache hits only" in report
+
+
+def test_report_does_not_warn_when_scenarios_match() -> None:
+    summary = make_summary(fix_type="test change")
+    summary["attempts"][1]["scenario_before"] = "same scenario"
+    summary["attempts"][1]["scenario_after"] = "same scenario"
+
+    report = render_fix_report(summary)
+
+    assert "Test now covers a narrower scenario" not in report
+
+
 def test_report_warns_for_masked_failure_path() -> None:
     summary = make_summary()
     summary["masks_failure_path"] = True

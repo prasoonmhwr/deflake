@@ -152,14 +152,19 @@ each proposed patch.
    `masks_failure_path: true`, rejects the masked patch, retries once with that
    feedback, and shows a strong warning in the report.
 7. It runs the target test 200 times in Docker using about 8 parallel
-   containers, printing progress in run order. If the target still fails, it
-   uses the new failing logs for the next attempt, up to 5 attempts.
+   containers, printing progress in run order. Verification stops as soon as
+   the first failed run proves the attempt is failing. If the target still
+   fails, it uses the new failing logs for the next attempt, up to 5 attempts.
 8. Once the target test passes, it runs the full test suite scoped to the
    target project directory (for example `demo/`) and compares it against a
    scoped baseline full-suite run. Console logs and report sections are labeled
-   `baseline` vs `after fix`. Failures not present in the baseline are
-   reported as regressions; a fix with regressions counts as failed and
-   triggers another attempt.
+   `baseline` vs `after fix`.
+9. Regression gate: whenever a full-suite run has failures, only the failed
+   tests are rerun 5 times and classified as `consistent-fail`, `flaky`, or
+   `pass`. A regression is reported only when a test passed reliably at
+   baseline and is classified `consistent-fail` after the fix. A fix with
+   regressions counts as failed and triggers another attempt. Classifications
+   are shown in the report.
 
 The command prints a JSON summary containing `success`, `fixed`, `branch`,
 `failure_rate`, `initial_failure_rate`, `report_file`, `full_suite`, parallel
@@ -177,13 +182,16 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 - The isolated branch name (`deflake/<test-name>`)
 - The diagnosis and fix type (`app fix` or `test change`) from the successful
   or final patch attempt, with a **Needs human review** warning for test changes
+- `scenario_before` / `scenario_after` comparison: if they differ for a test
+  change, the report adds **Test now covers a narrower scenario** with both
+  scenarios
 - An **Assertion modified** warning if the patch changes an assert line or
   loosens a numeric threshold
 - A strong **WARNING — failure path masked** block if any attempt has
   `masks_failure_path: true`
 - The unified diff that was applied
 - Separate `baseline` and `after fix` full-suite results with their scope,
-  failed tests, regressions, and log paths
+  failed tests, regressions, 5-run failure classifications, and log paths
 - Before and after failure rates with failed/run counts (for example,
   `16.0% (8/50 failed)`)
 - An excerpt of the initial failing assertion
@@ -317,8 +325,16 @@ Options:
 deflake pr <branch> [--base BASE] [--remote origin]
 ```
 
-`gh` and `git` must be installed and authenticated; the remote branch is
-created with `git push --set-upstream origin <branch>`.
+Before creating the PR, Deflake verifies that:
+
+1. The git remote exists.
+2. The base branch exists on the remote.
+3. The fix branch has at least one commit ahead of the base branch.
+4. The fix branch was pushed successfully.
+
+If any check fails, Deflake prints an actionable message explaining what to do
+instead of passing through a raw GraphQL error. `gh` and `git` must be
+installed and authenticated.
 
 ## Run the demo without Docker
 

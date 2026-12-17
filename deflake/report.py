@@ -530,6 +530,27 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             ]
         )
 
+    scenario_before = ""
+    scenario_after = ""
+    if primary is not None:
+        if isinstance(primary.get("scenario_before"), str):
+            scenario_before = " ".join(primary["scenario_before"].split())
+        if isinstance(primary.get("scenario_after"), str):
+            scenario_after = " ".join(primary["scenario_after"].split())
+    if (
+        fix_type.lower() == "test change"
+        and scenario_before
+        and scenario_after
+        and scenario_before != scenario_after
+    ):
+        lines.extend(
+            [
+                "",
+                "> **Test now covers a narrower scenario:** "
+                f"Before: {scenario_before} After: {scenario_after}",
+            ]
+        )
+
     lines.extend(["", "## Diagnosis", ""])
     if diagnosis:
         lines.append(diagnosis)
@@ -597,6 +618,20 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                     else "none"
                 )
             )
+        classifications = record.get("classifications")
+        if isinstance(classifications, dict) and classifications:
+            lines.append("- **Failure classification (5 reruns):**")
+            for test_name in sorted(classifications):
+                info = classifications[test_name]
+                if not isinstance(info, dict):
+                    continue
+                passed = info.get("passed", 0)
+                runs = info.get("runs", 5)
+                lines.append(
+                    f"  - {_inline_code(str(test_name))}: "
+                    f"{info.get('classification', 'unknown')} "
+                    f"({passed}/{runs} passed)"
+                )
         log_file = record.get("log_file")
         if isinstance(log_file, str) and log_file:
             lines.append(
@@ -606,6 +641,34 @@ def render_fix_report(summary: dict[str, Any]) -> str:
 
     append_suite_details("baseline", baseline_suite)
     append_suite_details("after fix", full_suite)
+    attempt_classification_lines: list[str] = []
+    for attempt in attempts_list:
+        if not isinstance(attempt, dict):
+            continue
+        attempt_suite = attempt.get("full_suite")
+        if not isinstance(attempt_suite, dict):
+            continue
+        classifications = attempt_suite.get("classifications")
+        if not isinstance(classifications, dict) or not classifications:
+            continue
+        entries = []
+        for test_name in sorted(classifications):
+            info = classifications[test_name]
+            if not isinstance(info, dict):
+                continue
+            entries.append(
+                f"{_inline_code(str(test_name))}: "
+                f"{info.get('classification', 'unknown')} "
+                f"({info.get('passed', 0)}/{info.get('runs', 5)} passed)"
+            )
+        if entries:
+            attempt_classification_lines.append(
+                f"- **Attempt {attempt.get('attempt')} — Failure classification (5 reruns):** "
+                + "; ".join(entries)
+            )
+    if attempt_classification_lines:
+        lines.extend(["", "### failure classifications by attempt", ""])
+        lines.extend(attempt_classification_lines)
     if lines and lines[-1] == "":
         lines.pop()
 
