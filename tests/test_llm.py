@@ -139,7 +139,8 @@ def test_parse_patch_result_reads_edits_fix_type_and_confidence() -> None:
                 "confidence": "medium",
                 "scenario_before": "old scenario",
                 "scenario_after": "new scenario",
-                "behavior_changes": ["get() on a cache miss is no longer slow"],
+                "intended_changes": ["cache reads no longer block behind refresh"],
+                "side_effects": ["get() on a cache miss is no longer slow"],
                 "edits": edits,
             }
         )
@@ -149,7 +150,8 @@ def test_parse_patch_result_reads_edits_fix_type_and_confidence() -> None:
     assert parsed.confidence == "medium"
     assert parsed.scenario_before == "old scenario"
     assert parsed.scenario_after == "new scenario"
-    assert parsed.behavior_changes == ["get() on a cache miss is no longer slow"]
+    assert parsed.intended_changes == ["cache reads no longer block behind refresh"]
+    assert parsed.side_effects == ["get() on a cache miss is no longer slow"]
     assert parsed.edits == edits
 
 

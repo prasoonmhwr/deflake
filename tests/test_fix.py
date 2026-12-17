@@ -850,3 +850,155 @@ def test_parse_patch_response_accepts_fenced_json() -> None:
     )
     assert diagnosis == "reason"
     assert edits == [{"file": "x.py", "search": "a", "replace": "b"}]
+
+
+def make_app_project(tmp_path: Path) -> tuple[Path, Path, Path]:
+    project = tmp_path / "project"
+    project.mkdir()
+    app_file = project / "app.py"
+    app_file.write_text(
+        "import time\n"
+        "FIXED = False\n"
+        "def work():\n"
+        "    time.sleep(0.05)\n"
+        "    return FIXED\n",
+        encoding="utf-8",
+    )
+    test_file = project / "test_demo.py"
+    test_file.write_text(
+        "from app import work\n"
+        "def test_flaky():\n"
+        "    assert work()\n",
+        encoding="utf-8",
+    )
+    return project, app_file, test_file
+
+
+def install_fake_docker_for_app(
+    tmp_path: Path, monkeypatch, app_file: Path, test_file: Path
+) -> None:
+    install_fake_docker(tmp_path / "bin", monkeypatch, test_file)
+    monkeypatch.setenv("FAKE_FLAKY_FILE", str(app_file))
+    monkeypatch.setenv("FAKE_FLAKY_RELATIVE", app_file.name)
+
+
+def test_fix_rejects_first_work_removal_and_retries_with_feedback(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from deflake.fixer import WORK_REMOVAL_FEEDBACK
+
+    _project, app_file, test_file = make_app_project(tmp_path)
+    install_fake_docker_for_app(tmp_path, monkeypatch, app_file, test_file)
+    removal_edit = make_edit("app.py", "    time.sleep(0.05)\n", "")
+    balanced_edit = make_edit(
+        "app.py",
+        "FIXED = False\ndef work():\n    time.sleep(0.05)\n",
+        "FIXED = True\ndef work():\n    time.sleep(0.05)\n",
+    )
+    calls: list[str] = []
+
+    def fake_generate(system_prompt, user_prompt, config):
+        calls.append(user_prompt)
+        edits = [removal_edit] if len(calls) == 1 else [balanced_edit]
+        return json.dumps(
+            {
+                "diagnosis": "app fix attempt",
+                "fix_type": "app fix",
+                "intended_changes": ["work returns fixed value"],
+                "edits": edits,
+            }
+        )
+
+    monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
+
+    exit_code = main(
+        [
+            "fix",
+            str(test_file),
+            "test_flaky",
+            "--runs",
+            "2",
+            "--attempts",
+            "2",
+            "--initial-runs",
+            "1",
+            "--quiet",
+            "--output-dir",
+            str(tmp_path / "fixes"),
+        ]
+    )
+
+    assert exit_code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["success"] is True
+    assert len(summary["attempts"]) == 2
+    first, second = summary["attempts"]
+    assert first["removes_work"] is True
+    assert first["removes_work_rejected"] is True
+    assert first["error"] == WORK_REMOVAL_FEEDBACK
+    assert second["removes_work"] is False
+    assert second["verification"]["failure_rate"] == 0.0
+    assert summary["removes_work"] is False
+    assert WORK_REMOVAL_FEEDBACK in calls[1]
+    assert "time.sleep(0.05)" in calls[1]
+    assert "## app.py" in calls[1]
+    assert "FIXED = False" in calls[1]
+    report = Path(summary["report_file"]).read_text(encoding="utf-8")
+    assert "Guardrail" in report
+    assert "removes_work: true" not in report
+
+
+def test_fix_accepts_second_work_removal_with_strong_warning(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    _project, app_file, test_file = make_app_project(tmp_path)
+    install_fake_docker_for_app(tmp_path, monkeypatch, app_file, test_file)
+    removal_edit = make_edit("app.py", "    time.sleep(0.05)\n", "")
+    removal_fix_edit = make_edit(
+        "app.py",
+        "FIXED = False\ndef work():\n    time.sleep(0.05)\n    return FIXED\n",
+        "FIXED = True\ndef work():\n    return FIXED\n",
+    )
+    calls: list[str] = []
+
+    def fake_generate(system_prompt, user_prompt, config):
+        calls.append(user_prompt)
+        edits = [removal_edit] if len(calls) == 1 else [removal_fix_edit]
+        return json.dumps(
+            {
+                "diagnosis": "remove slow work",
+                "fix_type": "app fix",
+                "edits": edits,
+            }
+        )
+
+    monkeypatch.setattr("deflake.fixer.generate_patch", fake_generate)
+
+    exit_code = main(
+        [
+            "fix",
+            str(test_file),
+            "test_flaky",
+            "--runs",
+            "2",
+            "--attempts",
+            "2",
+            "--initial-runs",
+            "1",
+            "--quiet",
+            "--output-dir",
+            str(tmp_path / "fixes"),
+        ]
+    )
+
+    assert exit_code == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["success"] is True
+    assert summary["removes_work"] is True
+    assert summary["attempts"][0]["removes_work_rejected"] is True
+    assert summary["attempts"][1]["removes_work"] is True
+    assert summary["attempts"][1]["removes_work_accepted"] is True
+    report = Path(summary["report_file"]).read_text(encoding="utf-8")
+    assert "removes_work: true" in report
+    assert "strong warning" in report
+    assert "Guardrail" in report

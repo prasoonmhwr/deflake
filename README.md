@@ -150,8 +150,8 @@ each proposed patch.
 4. It sends the failing logs, source, and any previous attempts to the
    configured LLM and asks for a JSON response containing `diagnosis`,
    `fix_type`, `confidence`, `scenario_before`, `scenario_after`,
-   `behavior_changes`, and `edits`: a list of `{file, search, replace}`
-   search/replace edits. Patch mechanics
+   `intended_changes`, `side_effects`, and `edits`: a list of `{file, search,
+   replace}` search/replace edits. Patch mechanics
    are kept out of the diagnosis field. The prompt requires observable behavior
    to be preserved, docstrings/comments to stay accurate (including class and
    function docstrings that describe the fixed bug), and legitimate application
@@ -175,15 +175,20 @@ each proposed patch.
 8. If a test-change patch adds monkeypatch/mock/patch/seed/freeze, Deflake sets
    `masks_failure_path: true`, rejects the masked patch, retries once with that
    feedback, and shows a strong warning in the report.
-9. It runs the target test 200 times in Docker using about 8 parallel
-   containers, printing progress in run order. Verification stops as soon as
-   the first failed run proves the attempt is failing. If the target still
-   fails, it uses the new failing logs for the next attempt, up to 5 attempts.
-10. Once the target test passes, it runs the full test suite scoped to the
+9. If an application patch has `removes_work: true` because it net-deletes lines
+   mentioning sleep, delay, retry, wait, or timeout, Deflake rejects it once
+   and retries with the feedback: "Do not remove or shorten simulated work.
+   Restructure locking or concurrency so the requirement holds while the work
+   still happens." A second removal is accepted with a strong warning.
+10. It runs the target test 200 times in Docker using about 8 parallel
+    containers, printing progress in run order. Verification stops as soon as
+    the first failed run proves the attempt is failing. If the target still
+    fails, it uses the new failing logs for the next attempt, up to 5 attempts.
+11. Once the target test passes, it runs the full test suite scoped to the
     target project directory (for example `demo/`) and compares it against a
     scoped baseline full-suite run. Console logs and report sections are labeled
     `baseline` vs `after fix`.
-11. Regression gate: whenever a full-suite run has failures, only the failed
+12. Regression gate: whenever a full-suite run has failures, only the failed
     tests are rerun 5 times and classified as `consistent-fail`, `flaky`, or
     `pass`. A regression is reported only when a test passed reliably at
     baseline and is classified `consistent-fail` after the fix. When an
@@ -191,7 +196,7 @@ each proposed patch.
     the baseline worktree and both results are shown. A fix with regressions
     counts as failed and triggers another attempt. Classifications are shown in
     the report.
-12. The report diff is generated with `git diff` from the base commit to the
+13. The report diff is generated with `git diff` from the base commit to the
     fix commit, rather than rendering search/replace blocks.
 
 The command prints a JSON summary containing `success`, `fixed`, `branch`,
@@ -222,13 +227,14 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
   has `masks_failure_path: true`; earlier rejected masked attempts show an
   informational **Guardrail** line with the rejected pattern and that a retry
   followed
-- A review warning and a **Medium** confidence cap when an app patch has
+- A strong review warning and a **Medium** confidence cap when an app patch has
   `removes_work: true` (net-deleting lines mentioning sleep, delay, retry,
-  wait, or timeout)
-- `behavior_changes` shown in the report, with a review warning and a **Medium**
-  confidence cap when the list is non-empty
-- A **Time** summary line with total LLM time, verification wall time, and
-  total elapsed time
+  wait, or timeout); a first removal is rejected with a retry, while a second
+  removal is accepted with the strong warning
+- `intended_changes` and `side_effects` shown in the report; only non-empty
+  `side_effects` triggers a review warning and a **Medium** confidence cap
+- A **Time** summary line with total LLM time, verification wall time, total
+  elapsed time, and tokens/sec per LLM call
 - The unified diff from the base commit to the fix commit, or `Proposed patch
   (not applied)` with the edit error when an edit failed (the error is kept out
   of the diagnosis field; raw edits remain in `edits.json`)

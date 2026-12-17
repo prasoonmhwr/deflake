@@ -258,7 +258,7 @@ def _confidence_assessment(
     fix_type: str,
     initial_runs: Any,
     removes_work: bool = False,
-    behavior_changes: list[str] | None = None,
+    side_effects: list[str] | None = None,
 ) -> tuple[str, str]:
     attempts = summary.get("attempts")
     attempts_used = len(attempts) if isinstance(attempts, list) else 0
@@ -306,9 +306,9 @@ def _confidence_assessment(
     if removes_work and level == "High":
         level = "Medium"
         cap_reasons.append("capped at Medium because removes_work is true")
-    if behavior_changes and level == "High":
+    if side_effects and level == "High":
         level = "Medium"
-        cap_reasons.append("capped at Medium because behavior_changes is not empty")
+        cap_reasons.append("capped at Medium because side_effects is not empty")
 
     note = f"{level} confidence: {reason}."
     if cap_reasons:
@@ -485,7 +485,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     if primary is not None:
         recorded_removes_work = primary.get("removes_work")
         if isinstance(recorded_removes_work, bool):
-            removes_work = removes_work or recorded_removes_work
+            removes_work = recorded_removes_work
         elif fix_type.lower() == "app fix" and primary_edits:
             try:
                 removes_work = removes_work or bool(
@@ -493,20 +493,21 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 )
             except Exception:
                 pass
-    behavior_changes: list[str] = []
-    raw_primary_changes = (
-        primary.get("behavior_changes") if isinstance(primary, dict) else None
-    )
-    raw_summary_changes = summary.get("behavior_changes")
-    raw_changes = (
-        raw_primary_changes
-        if isinstance(raw_primary_changes, list)
-        else raw_summary_changes
-    )
-    if isinstance(raw_changes, list):
-        behavior_changes = [
-            str(change).strip() for change in raw_changes if str(change).strip()
-        ]
+
+    def _change_list(field_name: str) -> list[str]:
+        raw_primary = (
+            primary.get(field_name) if isinstance(primary, dict) else None
+        )
+        raw_summary = summary.get(field_name)
+        raw = raw_primary if isinstance(raw_primary, list) else raw_summary
+        if not isinstance(raw, list):
+            return []
+        return [str(change).strip() for change in raw if str(change).strip()]
+
+    intended_changes = _change_list("intended_changes")
+    side_effects = _change_list("side_effects")
+    if not side_effects:
+        side_effects = _change_list("behavior_changes")
     _confidence_level, confidence_note = _confidence_assessment(
         summary,
         primary,
@@ -514,7 +515,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         fix_type,
         initial_runs,
         removes_work=removes_work,
-        behavior_changes=behavior_changes,
+        side_effects=side_effects,
     )
     rule_of_three_text = _rule_of_three_text(verification)
 
@@ -609,6 +610,37 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     if not isinstance(total_elapsed_value, (int, float)):
         total_elapsed_value = _sum_attempt_field("total_elapsed_seconds")
 
+    def _tokens_per_second_text() -> str:
+        call_rates: list[str] = []
+        for index, attempt in enumerate(attempts_list, start=1):
+            if not isinstance(attempt, dict):
+                continue
+            latency = attempt.get("llm_latency_seconds")
+            if not isinstance(latency, (int, float)) or float(latency) <= 0:
+                continue
+            total = attempt.get("total_tokens")
+            completion = attempt.get("completion_tokens")
+            if not isinstance(total, int):
+                prompt = attempt.get("prompt_tokens")
+                if isinstance(prompt, int) and isinstance(completion, int):
+                    total = prompt + completion
+            parts: list[str] = []
+            if isinstance(total, int):
+                parts.append(f"{total / float(latency):.1f} tokens/sec (total)")
+            if isinstance(completion, int):
+                parts.append(
+                    f"{completion / float(latency):.1f} tokens/sec (completion)"
+                )
+            if parts:
+                attempt_number = attempt.get("attempt", index)
+                call_rates.append(
+                    f"attempt {attempt_number}: " + ", ".join(parts)
+                )
+        if not call_rates:
+            return "unavailable"
+        return "; ".join(call_rates)
+
+    tokens_per_second_text = _tokens_per_second_text()
     lines: list[str] = [
         "# Deflake Fix Report",
         "",
@@ -628,15 +660,20 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         f"- **Rule of three upper bound:** {rule_of_three_text}",
         f"- **Time:** total LLM {float(llm_time_value):.2f}s; verification wall "
         f"{float(verification_wall_value):.2f}s; total elapsed "
-        f"{float(total_elapsed_value):.2f}s",
+        f"{float(total_elapsed_value):.2f}s; tokens/sec per LLM call: "
+        f"{tokens_per_second_text}",
     ]
     if scenario_before:
         lines.append(f"- **scenario_before:** {scenario_before}")
     if scenario_after:
         lines.append(f"- **scenario_after:** {scenario_after}")
-    if behavior_changes:
-        lines.append("- **behavior_changes:**")
-        for change in behavior_changes:
+    if intended_changes:
+        lines.append("- **intended_changes:**")
+        for change in intended_changes:
+            lines.append(f"  - {change}")
+    if side_effects:
+        lines.append("- **side_effects:**")
+        for change in side_effects:
             lines.append(f"  - {change}")
     if isinstance(original_check, dict):
         fails_text = original_check.get("fails_on_original")
@@ -679,20 +716,20 @@ def render_fix_report(summary: dict[str, Any]) -> str:
         lines.extend(
             [
                 "",
-                "> **Review warning (`removes_work: true`):** This app patch "
+                "> **Review warning (`removes_work: true`) — strong warning (WARNING):** This app patch "
                 f"net-deletes lines mentioning {terms_text}. Confirm it preserves "
                 "the required work and observable behavior instead of hiding the "
                 "slow or failing path.",
             ]
         )
 
-    if behavior_changes:
+    if side_effects:
         lines.extend(
             [
                 "",
-                "> **Review warning (`behavior_changes`):** This fix reports "
-                "observable application behavior changes: "
-                + "; ".join(behavior_changes)
+                "> **Review warning (`side_effects`):** This fix reports observable "
+                "side effects for other callers or tests: "
+                + "; ".join(side_effects)
                 + ". Confirm these changes are intentional and acceptable.",
             ]
         )
@@ -743,6 +780,24 @@ def render_fix_report(summary: dict[str, Any]) -> str:
                 "",
                 f"> **Guardrail:** Attempt {attempt.get('attempt')} was rejected "
                 f"for using a masked-failure pattern ({terms_text}); a retry followed.",
+            ]
+        )
+
+    for attempt in attempts_list:
+        if not isinstance(attempt, dict) or not attempt.get("removes_work_rejected"):
+            continue
+        work_terms = attempt.get("work_terms")
+        terms_text = (
+            ", ".join(str(item) for item in work_terms)
+            if isinstance(work_terms, list) and work_terms
+            else "sleep/delay/retry/wait/timeout"
+        )
+        lines.extend(
+            [
+                "",
+                f"> **Guardrail:** Attempt {attempt.get('attempt')} was rejected "
+                f"for removing or shortening simulated work ({terms_text}); a retry "
+                "followed.",
             ]
         )
 

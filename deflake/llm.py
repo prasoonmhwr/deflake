@@ -68,6 +68,8 @@ class ParsedPatch:
     confidence: str | None = None
     scenario_before: str | None = None
     scenario_after: str | None = None
+    intended_changes: list[str] = field(default_factory=list)
+    side_effects: list[str] = field(default_factory=list)
     behavior_changes: list[str] = field(default_factory=list)
 
 
@@ -368,17 +370,30 @@ def parse_patch_result(text: str) -> ParsedPatch:
     raw_scenario_after = data.get("scenario_after")
     if raw_scenario_after is not None and not isinstance(raw_scenario_after, str):
         raise LLMError("LLM response 'scenario_after' must be a string")
-    raw_behavior_changes = data.get("behavior_changes", [])
-    if raw_behavior_changes is None:
-        raw_behavior_changes = []
-    if not isinstance(raw_behavior_changes, list):
-        raise LLMError("LLM response 'behavior_changes' must be a list of strings")
-    behavior_changes: list[str] = []
-    for item in raw_behavior_changes:
-        if not isinstance(item, str):
-            raise LLMError("LLM response 'behavior_changes' must be a list of strings")
-        if item.strip():
-            behavior_changes.append(item.strip())
+    def _string_list(key: str) -> list[str]:
+        raw = data.get(key, [])
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list):
+            raise LLMError(f"LLM response '{key}' must be a list of strings")
+        cleaned: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise LLMError(
+                    f"LLM response '{key}' must be a list of strings"
+                )
+            if item.strip():
+                cleaned.append(item.strip())
+        return cleaned
+
+    intended_changes = _string_list("intended_changes")
+    side_effects = _string_list("side_effects")
+    behavior_changes = _string_list("behavior_changes")
+    new_change_keys_present = (
+        "intended_changes" in data or "side_effects" in data
+    )
+    if behavior_changes and not new_change_keys_present:
+        side_effects = list(behavior_changes)
 
     diagnosis = diagnosis.strip()
     _embedded_diff, diagnosis_without_diff = _extract_diff_from_text(diagnosis)
@@ -391,6 +406,8 @@ def parse_patch_result(text: str) -> ParsedPatch:
         confidence=raw_confidence.strip() if isinstance(raw_confidence, str) and raw_confidence.strip() else None,
         scenario_before=raw_scenario_before.strip() if isinstance(raw_scenario_before, str) and raw_scenario_before.strip() else None,
         scenario_after=raw_scenario_after.strip() if isinstance(raw_scenario_after, str) and raw_scenario_after.strip() else None,
+        intended_changes=intended_changes,
+        side_effects=side_effects,
         behavior_changes=behavior_changes,
     )
 

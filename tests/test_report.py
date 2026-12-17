@@ -298,19 +298,38 @@ def test_report_strong_warning_when_final_attempt_is_masked() -> None:
     assert "monkeypatch" in report
 
 
-def test_report_shows_behavior_changes_and_caps_confidence() -> None:
+def test_report_shows_intended_changes_without_capping_confidence() -> None:
     summary = make_summary(fix_type="app fix")
-    summary["attempts"][1]["behavior_changes"] = [
+    summary["attempts"][1]["intended_changes"] = [
+        "cache reads no longer block behind refresh"
+    ]
+
+    report = render_fix_report(summary)
+
+    assert "- **intended_changes:**" in report
+    assert "cache reads no longer block behind refresh" in report
+    assert "Review warning (`side_effects`)" not in report
+    assert "**Confidence:** High confidence" in report
+
+
+def test_report_shows_side_effects_and_caps_confidence() -> None:
+    summary = make_summary(fix_type="app fix")
+    summary["attempts"][1]["intended_changes"] = [
+        "cache reads no longer block behind refresh"
+    ]
+    summary["attempts"][1]["side_effects"] = [
         "get() on a cache miss is no longer slow"
     ]
 
     report = render_fix_report(summary)
 
-    assert "behavior_changes" in report
+    assert "- **intended_changes:**" in report
+    assert "cache reads no longer block behind refresh" in report
+    assert "- **side_effects:**" in report
     assert "get() on a cache miss is no longer slow" in report
-    assert "Review warning (`behavior_changes`)" in report
+    assert "Review warning (`side_effects`)" in report
     assert "**Confidence:** Medium confidence" in report
-    assert "capped at Medium because behavior_changes is not empty" in report
+    assert "capped at Medium because side_effects is not empty" in report
 
 
 def test_report_summary_has_time_line() -> None:
@@ -318,6 +337,9 @@ def test_report_summary_has_time_line() -> None:
     report = render_fix_report(summary)
 
     assert "**Time:** total LLM 2.47s; verification wall 0.00s; total elapsed 28.00s" in report
+    assert "tokens/sec per LLM call:" in report
+    assert "attempt 1: 121.6 tokens/sec (total), 40.5 tokens/sec (completion)" in report
+    assert "attempt 2: 121.6 tokens/sec (total), 40.5 tokens/sec (completion)" in report
 
 
 def test_report_warns_when_patch_modifies_assertion() -> None:

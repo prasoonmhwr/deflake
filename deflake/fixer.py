@@ -40,6 +40,10 @@ MAX_PREVIOUS_PATCH_CHARS = 8_000
 APP_FIX = "app fix"
 TEST_CHANGE = "test change"
 APP_AND_TEST_CHANGE = "app fix + test change"
+WORK_REMOVAL_FEEDBACK = (
+    "Do not remove or shorten simulated work. Restructure locking or concurrency "
+    "so the requirement holds while the work still happens."
+)
 
 
 def _is_test_change_type(fix_type: str | None) -> bool:
@@ -55,7 +59,8 @@ Return ONLY a JSON object with exactly these keys:
   "fix_type": either "app fix" or "test change",
   "scenario_before": the scenario the test covered before the fix,
   "scenario_after": the scenario the test covers after the fix,
-  "behavior_changes": a list of observable application behavior changes, if any,
+  "intended_changes": a list of observable behavior changes that are the intended fix itself,
+  "side_effects": a list of observable behavior changes for other callers or tests (empty if none),
   "confidence": a one-line confidence note about the fix,
   "edits": a list of search/replace edit objects.
 Each edit object must have exactly these keys:
@@ -513,6 +518,8 @@ def build_user_prompt(
             error = attempt.get("error")
             if error:
                 lines.append(f"Edit/application error: {error}")
+            if attempt.get("removes_work_rejected"):
+                lines.append(f"removes_work feedback: {WORK_REMOVAL_FEEDBACK}")
             if attempt.get("masks_failure_path"):
                 mask_terms = attempt.get("mask_terms")
                 terms_text = (
@@ -950,6 +957,8 @@ def fix_test(
         "regressions": [],
         "masks_failure_path": False,
         "removes_work": False,
+        "intended_changes": [],
+        "side_effects": [],
         "behavior_changes": [],
         "base_commit": None,
         "fix_commit": None,
@@ -1149,6 +1158,7 @@ def fix_test(
     try:
         attempt_limit = max_attempts
         mask_retry_granted = False
+        removal_retry_granted = False
         attempt_number = 0
         all_changed_files: set[str] = set()
         while attempt_number < attempt_limit:
@@ -1169,11 +1179,15 @@ def fix_test(
                 "confidence": None,
                 "scenario_before": None,
                 "scenario_after": None,
+                "intended_changes": [],
+                "side_effects": [],
                 "behavior_changes": [],
                 "assertion_modified": False,
                 "masks_failure_path": False,
                 "mask_terms": [],
                 "removes_work": False,
+                "removes_work_rejected": False,
+                "removes_work_accepted": False,
                 "removed_work_lines": 0,
                 "added_work_lines": 0,
                 "work_terms": [],
@@ -1286,7 +1300,11 @@ def fix_test(
                 attempt_record["confidence"] = parsed.confidence
                 attempt_record["scenario_before"] = parsed.scenario_before
                 attempt_record["scenario_after"] = parsed.scenario_after
+                attempt_record["intended_changes"] = list(parsed.intended_changes)
+                attempt_record["side_effects"] = list(parsed.side_effects)
                 attempt_record["behavior_changes"] = list(parsed.behavior_changes)
+                summary["intended_changes"] = list(parsed.intended_changes)
+                summary["side_effects"] = list(parsed.side_effects)
                 summary["behavior_changes"] = list(parsed.behavior_changes)
                 attempt_record["model_fix_type"] = parsed.fix_type
 
@@ -1340,7 +1358,17 @@ def fix_test(
                     else []
                 )
                 if attempt_record["removes_work"]:
+                    if not removal_retry_granted:
+                        removal_retry_granted = True
+                        attempt_record["removes_work_rejected"] = True
+                        attempt_record["changed_files"] = planned_files
+                        attempt_limit = max(attempt_limit, attempt_number + 1)
+                        summary["removes_work"] = False
+                        raise PatchError(WORK_REMOVAL_FEEDBACK)
+                    attempt_record["removes_work_accepted"] = True
                     summary["removes_work"] = True
+                else:
+                    summary["removes_work"] = False
 
                 masking = assess_patch_masking(edits, final_fix_type)
                 raw_mask_terms = masking.get("mask_terms")
