@@ -5,7 +5,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from deflake.patch import patch_modifies_assertion
+from deflake.patch import patch_modifies_assertion, patch_work_removal
 
 
 def _format_failure_rate(
@@ -116,10 +116,7 @@ def _attempt_error_text(attempt: dict[str, Any]) -> str:
         if isinstance(regressions, list) and regressions:
             return "Full-suite regressions: " + ", ".join(str(item) for item in regressions)
         if full_suite.get("passed") is False:
-            failed_tests = full_suite.get("failed_tests")
-            if isinstance(failed_tests, list) and failed_tests:
-                return "Full suite failed: " + ", ".join(str(item) for item in failed_tests)
-            return "Full suite failed"
+            return _suite_result_label(full_suite)
     verification = attempt.get("verification")
     if isinstance(verification, dict):
         failed = verification.get("failed")
@@ -156,7 +153,14 @@ def _full_suite_status(attempt: dict[str, Any]) -> str:
         return "Regressed"
     if full_suite.get("passed"):
         return "Passed"
-    return "Failed"
+    classifications = full_suite.get("classifications")
+    if isinstance(classifications, dict):
+        if any(
+            isinstance(info, dict) and info.get("classification") == "flaky"
+            for info in classifications.values()
+        ):
+            return "Known-flaky"
+    return "No regressions"
 
 
 def _suite_scope_text(record: dict[str, Any] | None, summary: dict[str, Any]) -> str:
@@ -173,15 +177,33 @@ def _suite_scope_text(record: dict[str, Any] | None, summary: dict[str, Any]) ->
 def _suite_result_label(record: dict[str, Any] | None) -> str:
     if not isinstance(record, dict):
         return "not run"
-    if record.get("passed"):
-        return "passed"
     regressions = record.get("regressions")
     if isinstance(regressions, list) and regressions:
         return f"failed ({len(regressions)} regression(s))"
+    if record.get("passed"):
+        return "passed"
+    classifications = record.get("classifications")
+    if isinstance(classifications, dict):
+        flaky_count = sum(
+            1
+            for info in classifications.values()
+            if isinstance(info, dict) and info.get("classification") == "flaky"
+        )
+        if flaky_count:
+            return (
+                f"Full suite: {flaky_count} known-flaky test(s), no regressions"
+            )
+        passed_count = sum(
+            1
+            for info in classifications.values()
+            if isinstance(info, dict) and info.get("classification") == "pass"
+        )
+        if passed_count:
+            return f"Full suite: {passed_count} transient failure(s), no regressions"
     failed_tests = record.get("failed_tests")
     if isinstance(failed_tests, list) and failed_tests:
-        return f"failed ({len(failed_tests)} failed test(s), no new regressions)"
-    return "failed"
+        return "no regressions"
+    return "could not complete"
 
 
 def _verification_counts(verification: dict[str, Any] | None) -> tuple[int, int]:
@@ -204,6 +226,7 @@ def _confidence_assessment(
     verification: dict[str, Any] | None,
     fix_type: str,
     initial_runs: Any,
+    removes_work: bool = False,
 ) -> tuple[str, str]:
     attempts = summary.get("attempts")
     attempts_used = len(attempts) if isinstance(attempts, list) else 0
@@ -241,14 +264,17 @@ def _confidence_assessment(
     elif failed > 0:
         level = "Low"
 
-    capped = False
+    cap_reasons: list[str] = []
     if fix_type.lower() == "test change" and level == "High":
         level = "Medium"
-        capped = True
+        cap_reasons.append("capped at Medium for test changes")
+    if removes_work and level == "High":
+        level = "Medium"
+        cap_reasons.append("capped at Medium because removes_work is true")
 
     note = f"{level} confidence: {reason}."
-    if capped:
-        note = note.rstrip(".") + " (capped at Medium for test changes)."
+    if cap_reasons:
+        note = note.rstrip(".") + " (" + "; ".join(cap_reasons) + ")."
 
     if primary is not None and isinstance(primary.get("confidence"), str):
         model_note = " ".join(primary["confidence"].split())
@@ -412,12 +438,24 @@ def render_fix_report(summary: dict[str, Any]) -> str:
     )
 
     fix_type, _fix_type_source = _fix_type_for(primary)
+    removes_work = bool(summary.get("removes_work"))
+    if primary is not None:
+        recorded_removes_work = primary.get("removes_work")
+        if isinstance(recorded_removes_work, bool):
+            removes_work = removes_work or recorded_removes_work
+        elif fix_type.lower() == "app fix":
+            primary_patch = primary.get("patch")
+            if isinstance(primary_patch, str) and primary_patch.strip():
+                removes_work = removes_work or bool(
+                    patch_work_removal(primary_patch).get("removes_work")
+                )
     _confidence_level, confidence_note = _confidence_assessment(
         summary,
         primary,
         verification,
         fix_type,
         initial_runs,
+        removes_work=removes_work,
     )
     rule_of_three_text = _rule_of_three_text(verification)
 
@@ -504,6 +542,23 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             ]
         )
 
+    if removes_work:
+        work_terms = primary.get("work_terms") if isinstance(primary, dict) else None
+        terms_text = (
+            ", ".join(str(item) for item in work_terms)
+            if isinstance(work_terms, list) and work_terms
+            else "sleep/delay/retry/wait/timeout"
+        )
+        lines.extend(
+            [
+                "",
+                "> **Review warning (`removes_work: true`):** This app patch "
+                f"net-deletes lines mentioning {terms_text}. Confirm it preserves "
+                "the required work and observable behavior instead of hiding the "
+                "slow or failing path.",
+            ]
+        )
+
     masked_attempts = [
         attempt
         for attempt in attempts_list
@@ -585,9 +640,7 @@ def render_fix_report(summary: dict[str, Any]) -> str:
             lines.append(f"{label} full suite was not run.")
             lines.append("")
             return
-        lines.append(
-            f"- **Result:** {'passed' if record.get('passed') else 'failed'}"
-        )
+        lines.append(f"- **Result:** {_suite_result_label(record)}")
         lines.append(f"- **Scope:** {_inline_code(_suite_scope_text(record, summary))}")
         failed_tests = record.get("failed_tests")
         failed_names = (

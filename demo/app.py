@@ -1,11 +1,42 @@
 """Small application with an intentionally unsafe counter and a real cache."""
 
 import random
+import threading
 import time
 
 SLOW_COMPUTE_RATE = 0.2
 SLOW_COMPUTE_DELAY_SECONDS = 0.05
-_CACHE: dict[str, str] = {}
+
+
+class Cache:
+    """In-memory cache.
+
+    ``refresh`` holds the cache lock during the slow recompute while ``get``
+    takes the same lock, so a slow refresh blocks readers.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values: dict[str, str] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._values.clear()
+
+    def get(self, key: str) -> str:
+        with self._lock:
+            if key not in self._values:
+                self._values[key] = _compute_value(key)
+            return self._values[key]
+
+    def refresh(self, key: str) -> str:
+        with self._lock:
+            value = _compute_value(key)
+            self._values[key] = value
+            return value
+
+
+_DEFAULT_CACHE = Cache()
 
 
 class Counter:
@@ -21,8 +52,8 @@ class Counter:
 
 
 def clear_cache() -> None:
-    """Clear the in-memory cache."""
-    _CACHE.clear()
+    """Clear the default in-memory cache."""
+    _DEFAULT_CACHE.clear()
 
 
 def _compute_value(key: str) -> str:
@@ -33,12 +64,13 @@ def _compute_value(key: str) -> str:
 
 
 def get_cached_value(key: str) -> str:
-    """Return a cached value, computing and storing it on a cache miss."""
-    if key in _CACHE:
-        return _CACHE[key]
-    value = _compute_value(key)
-    _CACHE[key] = value
-    return value
+    """Return a cached value from the default cache, computing on a miss."""
+    return _DEFAULT_CACHE.get(key)
+
+
+def refresh_cached_value(key: str) -> str:
+    """Recompute and store a value in the default cache."""
+    return _DEFAULT_CACHE.refresh(key)
 
 
 def main() -> None:

@@ -2,7 +2,8 @@ import random
 import threading
 import time
 
-from demo.app import Counter, clear_cache, get_cached_value
+import demo.app as demo_app
+from demo.app import Cache, Counter
 
 
 def test_counter_is_safe_for_concurrent_updates() -> None:
@@ -29,22 +30,49 @@ def test_counter_is_safe_for_concurrent_updates() -> None:
 
 
 def test_cache_miss_returns_recomputed_value(monkeypatch) -> None:
-    clear_cache()
-    monkeypatch.setattr("demo.app.random.random", lambda: 0.0)
+    cache = Cache()
+    calls: list[str] = []
 
-    assert get_cached_value("report") == "report:recomputed"
+    def compute(key: str) -> str:
+        calls.append(key)
+        return f"{key}:recomputed"
 
-    def fail_if_recomputed(key: str) -> str:
-        raise AssertionError(f"cached value for {key!r} was recomputed")
+    monkeypatch.setattr("demo.app._compute_value", compute)
 
-    monkeypatch.setattr("demo.app._compute_value", fail_if_recomputed)
-    assert get_cached_value("report") == "report:recomputed"
+    assert cache.get("report") == "report:recomputed"
+    assert cache.get("report") == "report:recomputed"
+    assert calls == ["report"]
 
 
-def test_operation_finishes_before_deadline() -> None:
-    clear_cache()
+def test_refresh_recomputes_value_and_updates_cache(monkeypatch) -> None:
+    cache = Cache()
+    monkeypatch.setattr("demo.app._compute_value", lambda key: f"{key}:first")
+    assert cache.refresh("report") == "report:first"
+    assert cache.get("report") == "report:first"
+
+    monkeypatch.setattr("demo.app._compute_value", lambda key: f"{key}:second")
+    assert cache.refresh("report") == "report:second"
+    assert cache.get("report") == "report:second"
+
+
+def test_operation_finishes_before_deadline(monkeypatch) -> None:
+    cache = Cache()
+    compute_entered = threading.Event()
+    original_compute = demo_app._compute_value
+
+    def observed_compute(key: str) -> str:
+        compute_entered.set()
+        return original_compute(key)
+
+    monkeypatch.setattr("demo.app._compute_value", observed_compute)
+    worker = threading.Thread(target=cache.refresh, args=("report",))
+    worker.start()
+    assert compute_entered.wait(timeout=1.0)
+
     started_at = time.perf_counter()
-    get_cached_value("report")
+    cache.get("report")
     elapsed = time.perf_counter() - started_at
+    worker.join(timeout=1.0)
 
+    assert not worker.is_alive()
     assert elapsed < 0.04

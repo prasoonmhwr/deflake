@@ -164,6 +164,45 @@ def test_report_does_not_warn_when_scenarios_match() -> None:
     assert "Test now covers a narrower scenario" not in report
 
 
+def test_report_warns_and_caps_confidence_when_work_is_removed() -> None:
+    summary = make_summary(fix_type="app fix")
+    summary["attempts"][1]["removes_work"] = True
+    summary["attempts"][1]["work_terms"] = ["sleep"]
+
+    report = render_fix_report(summary)
+
+    assert "removes_work: true" in report
+    assert "**Review warning" in report
+    assert "**Confidence:** Medium confidence" in report
+    assert "capped at Medium because removes_work is true" in report
+
+
+def test_report_shows_known_flaky_full_suite_without_failed_label() -> None:
+    summary = make_summary(fix_type="app fix")
+    summary["attempts"][1]["full_suite"] = {
+        "passed": False,
+        "failed_tests": ["demo/tests/test_flaky.py::test_timing"],
+        "regressions": [],
+        "classifications": {
+            "demo/tests/test_flaky.py::test_timing": {
+                "classification": "flaky",
+                "runs": 5,
+                "passed": 3,
+                "failed": 2,
+            }
+        },
+        "scope": "demo",
+    }
+
+    report = render_fix_report(summary)
+
+    assert (
+        "Full suite: 1 known-flaky test(s), no regressions" in report
+    )
+    assert "**after fix full suite:** failed" not in report
+    assert "**after fix full suite:** Full suite: 1 known-flaky test(s), no regressions" in report
+
+
 def test_report_warns_for_masked_failure_path() -> None:
     summary = make_summary()
     summary["masks_failure_path"] = True

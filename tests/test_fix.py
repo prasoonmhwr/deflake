@@ -6,6 +6,7 @@ from pathlib import Path
 
 from deflake.cli import main
 from deflake.fixer import classify_failed_tests, resolve_full_suite_scope
+from deflake.isolation import branch_name_for_target
 from deflake.llm import LLMResponse, parse_patch_response
 from deflake.patch import PatchError, apply_patch
 
@@ -176,7 +177,8 @@ def test_fix_applies_patch_and_verifies_until_zero_failures(
     report = report_file.read_text(encoding="utf-8")
     assert "# Deflake Fix Report" in report
     assert "**Status:** Fixed" in report
-    assert "**Branch:** `deflake/test_flaky`" in report
+    assert summary["branch"].startswith("deflake/test_flaky-")
+    assert "**Branch:** `" + summary["branch"] + "`" in report
     assert "**Fix type:** test change" in report
     assert "**Before failure rate:** 100.0% (3/3 failed)" in report
     assert "**After failure rate:** 0.0% (0/4 failed)" in report
@@ -368,7 +370,9 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
     assert exit_code == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["success"] is True
-    assert summary["branch"] == "deflake/test_flaky"
+    assert summary["branch"].startswith("deflake/test_flaky-")
+    assert "deflake/test_flaky-" in summary["branch"]
+    branch_name = summary["branch"]
     assert summary["isolation"] == "git-worktree"
     assert len(summary["attempts"]) == 2
     assert len(calls) == 2
@@ -403,15 +407,15 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
     )
     assert status.stdout == ""
     branches = subprocess.run(
-        ["git", "branch", "--list", "deflake/test_flaky"],
+        ["git", "branch", "--list", branch_name],
         cwd=project,
         check=True,
         capture_output=True,
         text=True,
     )
-    assert "deflake/test_flaky" in branches.stdout
+    assert branch_name in branches.stdout
     branch_file = subprocess.run(
-        ["git", "show", "deflake/test_flaky:test_demo.py"],
+        ["git", "show", f"{branch_name}:test_demo.py"],
         cwd=project,
         check=True,
         capture_output=True,
@@ -428,7 +432,7 @@ def test_fix_uses_git_worktree_branch_and_retries_regressions(
     assert worktrees.stdout.count("worktree ") == 1
 
     report = Path(summary["report_file"]).read_text(encoding="utf-8")
-    assert "**Branch:** `deflake/test_flaky`" in report
+    assert "**Branch:** `" + branch_name + "`" in report
     assert "## Full suite" in report
     assert "### baseline" in report
     assert "### after fix" in report
@@ -455,6 +459,17 @@ def test_patch_rejects_paths_outside_project(tmp_path) -> None:
         assert "parent-directory" in str(exc)
     else:
         raise AssertionError("expected patch to be rejected")
+
+
+def test_branch_name_contains_run_id_instead_of_numeric_suffix() -> None:
+    name = branch_name_for_target(
+        "demo/tests/test_flaky.py::test_flaky",
+        run_id="20261217T142858Z-abcd1234",
+    )
+    assert name == "deflake/test_flaky-20261217T142858Z-abcd1234"
+    generated = branch_name_for_target("demo/tests/test_flaky.py::test_flaky")
+    assert generated.startswith("deflake/test_flaky-")
+    assert not generated.endswith("-2")
 
 
 def test_classify_failed_tests_labels_pass_flaky_and_consistent_fail(

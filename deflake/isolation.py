@@ -4,20 +4,28 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
 from deflake.runner import DeflakeError
 
 
-def branch_name_for_target(target: str) -> str:
+def branch_name_for_target(target: str, run_id: str | None = None) -> str:
     if "::" in target:
         node_name = target.rsplit("::", 1)[-1]
     else:
         node_name = Path(target).stem
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", node_name).strip("-._")
-    return f"deflake/{sanitized or 'fix'}"
+    suffix_source = run_id or (
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
+    suffix = re.sub(r"[^A-Za-z0-9._-]+", "-", suffix_source).strip("-._")
+    return f"deflake/{sanitized or 'fix'}-{suffix}"
 
 
 def _run_git(git: str, cwd: Path, args: Iterable[str], *, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -45,10 +53,8 @@ def _git_repo_root(git: str, project_root: Path) -> Path | None:
 
 def _unique_branch_name(git: str, repo_root: Path, base: str) -> str:
     candidate = base
-    suffix = 2
     while _run_git(git, repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{candidate}"]).returncode == 0:
-        candidate = f"{base}-{suffix}"
-        suffix += 1
+        candidate = f"{base}-{uuid.uuid4().hex[:8]}"
     return candidate
 
 
@@ -177,9 +183,10 @@ def create_isolated_workspace(
     target: str,
     *,
     copy_parent: Path,
+    run_id: str | None = None,
 ) -> IsolatedWorkspace:
     project_root = project_root.resolve()
-    branch_base = branch_name_for_target(target)
+    branch_base = branch_name_for_target(target, run_id=run_id)
     git = shutil.which("git")
     repo_root = _git_repo_root(git, project_root) if git else None
 

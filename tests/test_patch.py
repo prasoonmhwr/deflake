@@ -1,5 +1,5 @@
-from deflake.fixer import assess_patch_masking
-from deflake.patch import apply_patch, patch_modifies_assertion
+from deflake.fixer import assess_patch_masking, assess_patch_work
+from deflake.patch import apply_patch, patch_modifies_assertion, patch_work_removal
 
 
 def test_apply_patch_recomputes_wrong_hunk_counts(tmp_path) -> None:
@@ -77,6 +77,51 @@ def test_patch_modifies_assertion_detects_loosened_deadline_assignment() -> None
         "+    DEADLINE_SECONDS = 0.08\n"
     )
     assert patch_modifies_assertion(loosened) is True
+
+
+def test_apply_patch_tolerates_trailing_whitespace_mismatch(tmp_path) -> None:
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha  \nbeta\ngamma\n", encoding="utf-8")
+    patch = (
+        "--- a/sample.txt\n"
+        "+++ b/sample.txt\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-alpha\n"
+        "-beta\n"
+        "+ALPHA\n"
+        "+BETA\n"
+        " gamma\n"
+    )
+
+    apply_patch(patch, tmp_path)
+
+    assert target.read_text(encoding="utf-8") == "ALPHA\nBETA\ngamma\n"
+
+
+def test_patch_work_removal_flags_net_deleted_sleep_line() -> None:
+    patch = (
+        "--- a/demo/app.py\n"
+        "+++ b/demo/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-    time.sleep(0.05)\n"
+        "+    pass\n"
+    )
+    result = patch_work_removal(patch)
+    assert result["removes_work"] is True
+    assert "sleep" in result["work_terms"]
+    assert assess_patch_work(patch, "app fix")["removes_work"] is True
+    assert assess_patch_work(patch, "test change")["removes_work"] is False
+
+
+def test_patch_work_removal_allows_balanced_rewrites() -> None:
+    patch = (
+        "--- a/demo/app.py\n"
+        "+++ b/demo/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-    time.sleep(0.05)\n"
+        "+    time.sleep(0.05)\n"
+    )
+    assert patch_work_removal(patch)["removes_work"] is False
 
 
 def test_masking_heuristic_flags_monkeypatch_patch() -> None:

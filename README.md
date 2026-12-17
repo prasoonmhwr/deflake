@@ -7,18 +7,19 @@ test inside Docker, and generate a markdown repair report. A small local web
 dashboard shows live run counts and a flake-rate chart.
 
 The bundled demo app contains an intentionally unsafe counter and a real
-in-memory cache whose compute function takes a blocking slow path on roughly
-20% of cache misses. Its pytest suite contains two intentionally probabilistic
-failures:
+in-memory cache. Its `refresh()` method holds the cache lock during a slow
+recompute (about 20% of calls) while `get()` takes the same lock, so a slow
+refresh blocks readers. Its pytest suite contains two intentionally
+probabilistic failures:
 
 - A threaded read-modify-write race, exposed on roughly 20% of runs.
-- A timing-dependent deadline assertion around the cache compute path, exposed
-  on roughly 20% of runs. The test itself has no randomness; it asserts a fixed
-  deadline.
+- A timing-dependent deadline assertion around concurrent `refresh()` and
+  `get()` calls, exposed on roughly 20% of runs. The test itself has no
+  randomness; it asserts a fixed deadline.
 
-A deterministic demo behavior test also verifies that a missed key returns the
-recomputed value (`<key>:recomputed`) and that the value is then held in the
-cache rather than recomputed.
+Deterministic demo behavior tests verify that a missed key returns the
+recomputed value and is then served from cache, and that `refresh()` recomputes
+and updates the cached value.
 
 The failure rates are approximate and can vary with platform load and thread
 scheduling. These tests are teaching fixtures, not a model for production
@@ -132,9 +133,10 @@ each proposed patch.
    directory or log file to reuse logs; otherwise it runs the test
    `--initial-runs` times (default: 50) to collect failing examples.
 2. It creates an isolated workspace: a git worktree on a new branch named
-   `deflake/<test-name>` when the project is a git repository, or an isolated
-   copy otherwise. The user's working tree is never modified. The branch name
-   is reported in the JSON summary and markdown report.
+   `deflake/<test-name>-<timestamp>-<run-id>` when the project is a git
+   repository, or an isolated copy otherwise. The user's working tree is never
+   modified. The branch name is reported in the JSON summary and markdown
+   report.
 3. It gathers the test file, source files referenced in tracebacks, and
    project modules reachable through Python imports from the isolated
    workspace.
@@ -179,7 +181,7 @@ prompt, LLM response, full-suite log, and verification log is saved under
 Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
 `report_file` in the JSON summary). The report contains:
 
-- The isolated branch name (`deflake/<test-name>`)
+- The isolated branch name (`deflake/<test-name>-<timestamp>-<run-id>`)
 - The diagnosis and fix type (`app fix` or `test change`) from the successful
   or final patch attempt, with a **Needs human review** warning for test changes
 - `scenario_before` / `scenario_after` comparison: if they differ for a test
@@ -189,9 +191,14 @@ Every fix run writes `.deflake/fixes/<fix-id>/report.md` (also listed as
   loosens a numeric threshold
 - A strong **WARNING — failure path masked** block if any attempt has
   `masks_failure_path: true`
+- A review warning and a **Medium** confidence cap when an app patch has
+  `removes_work: true` (net-deleting lines mentioning sleep, delay, retry,
+  wait, or timeout)
 - The unified diff that was applied
 - Separate `baseline` and `after fix` full-suite results with their scope,
   failed tests, regressions, 5-run failure classifications, and log paths
+- `Full suite: N known-flaky test(s), no regressions` when failures are
+  classified as flaky; `failed` is reserved for real regressions
 - Before and after failure rates with failed/run counts (for example,
   `16.0% (8/50 failed)`)
 - An excerpt of the initial failing assertion
@@ -304,11 +311,11 @@ session data and `GET /healthz` for a simple health check.
 
 ## Open a pull request for a fix branch
 
-After `deflake fix` completes, push its branch and open a PR using the matching
-`report.md` as the PR body:
+After `deflake fix` completes, push the branch name reported in its JSON
+summary/report and open a PR using the matching `report.md` as the PR body:
 
 ```bash
-deflake pr deflake/<test-name>
+deflake pr deflake/<test-name>-<timestamp>-<run-id>
 ```
 
 The command finds the latest fix report associated with the branch under

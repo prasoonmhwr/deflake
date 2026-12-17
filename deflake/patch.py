@@ -203,6 +203,13 @@ def _apply_hunks(
                     if lines[candidate : candidate + old_count] == old_block:
                         position = candidate
                         break
+                if position == -1:
+                    trimmed_block = [line.rstrip() for line in old_block]
+                    for candidate in candidates:
+                        segment = lines[candidate : candidate + old_count]
+                        if [line.rstrip() for line in segment] == trimmed_block:
+                            position = candidate
+                            break
             if position == -1:
                 raise PatchError(
                     f"hunk {hunk_number} for {relative_path} does not match the current file"
@@ -221,6 +228,7 @@ _MASKING_KEYWORD_RE = re.compile(
     r"\b(?:monkeypatch|mock|mocker|patch|seed|freeze|freezegun|stub)\b",
     re.IGNORECASE,
 )
+_WORK_KEYWORD_RE = re.compile(r"(?:sleep|delay|retry|wait|timeout)", re.IGNORECASE)
 _THRESHOLD_RE = re.compile(r"([<>]=?|==|!=)\s*(-?(?:\d+\.\d+|\d+))")
 
 
@@ -233,6 +241,36 @@ def patch_paths(patch_text: str) -> list[str]:
         if path not in paths:
             paths.append(path)
     return paths
+
+
+def patch_work_removal(patch_text: str) -> dict[str, object]:
+    """Assess whether a patch net-deletes lines mentioning work/time keywords."""
+    text = _strip_code_fence(patch_text).replace("\r\n", "\n").replace("\r", "\n")
+    removed: list[str] = []
+    added: list[str] = []
+    terms: set[str] = set()
+    for line in text.splitlines():
+        if line.startswith(("+++ ", "--- ", "diff --git ", "@@", "\\ No newline")):
+            continue
+        if not line.startswith(("+", "-")):
+            continue
+        content = line[1:]
+        matches = _WORK_KEYWORD_RE.findall(content)
+        if not matches:
+            continue
+        terms.update(match.lower() for match in matches)
+        if line.startswith("-"):
+            removed.append(content)
+        else:
+            added.append(content)
+    net_deleted = len(removed) - len(added)
+    return {
+        "removes_work": net_deleted > 0,
+        "removed_work_lines": len(removed),
+        "added_work_lines": len(added),
+        "net_deleted_work_lines": net_deleted,
+        "work_terms": sorted(terms),
+    }
 
 
 def patch_adds_masking(patch_text: str) -> list[str]:

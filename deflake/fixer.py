@@ -19,6 +19,7 @@ from deflake.patch import (
     patch_adds_masking,
     patch_modifies_assertion,
     patch_paths,
+    patch_work_removal,
 )
 from deflake.report import write_fix_report
 from deflake.runner import (
@@ -113,6 +114,18 @@ def assess_patch_masking(
         "masks_failure_path": bool(mask_terms),
         "mask_terms": mask_terms,
     }
+
+
+def assess_patch_work(patch_text: str, fix_type: str | None) -> dict[str, object]:
+    if not isinstance(fix_type, str) or fix_type.strip().lower() != APP_FIX:
+        return {
+            "removes_work": False,
+            "removed_work_lines": 0,
+            "added_work_lines": 0,
+            "net_deleted_work_lines": 0,
+            "work_terms": [],
+        }
+    return patch_work_removal(patch_text)
 
 
 def is_test_file(relative_path: str) -> bool:
@@ -773,6 +786,7 @@ def fix_test(
         "full_suite": None,
         "regressions": [],
         "masks_failure_path": False,
+        "removes_work": False,
         "logs_source": str(logs_path) if logs_path is not None else "initial_run",
         "output_dir": str(fix_dir),
         "summary_file": str(summary_path),
@@ -879,6 +893,7 @@ def fix_test(
         project_root,
         target,
         copy_parent=fix_dir,
+        run_id=fix_id,
     )
     work_root = workspace.root
     summary["branch"] = workspace.branch
@@ -939,6 +954,10 @@ def fix_test(
                 "assertion_modified": False,
                 "masks_failure_path": False,
                 "mask_terms": [],
+                "removes_work": False,
+                "removed_work_lines": 0,
+                "added_work_lines": 0,
+                "work_terms": [],
                 "patch": None,
                 "changed_files": [],
                 "error": None,
@@ -1037,6 +1056,25 @@ def fix_test(
                     fix_type_source = "inferred"
                 attempt_record["fix_type"] = final_fix_type
                 attempt_record["fix_type_source"] = fix_type_source
+
+                work_removal = assess_patch_work(patch_text, final_fix_type)
+                attempt_record["removes_work"] = bool(
+                    work_removal.get("removes_work")
+                )
+                attempt_record["removed_work_lines"] = int(
+                    work_removal.get("removed_work_lines", 0)
+                )
+                attempt_record["added_work_lines"] = int(
+                    work_removal.get("added_work_lines", 0)
+                )
+                raw_work_terms = work_removal.get("work_terms")
+                attempt_record["work_terms"] = (
+                    [str(item) for item in raw_work_terms]
+                    if isinstance(raw_work_terms, list)
+                    else []
+                )
+                if attempt_record["removes_work"]:
+                    summary["removes_work"] = True
 
                 masking = assess_patch_masking(patch_text, final_fix_type)
                 raw_mask_terms = masking.get("mask_terms")
