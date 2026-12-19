@@ -2,7 +2,6 @@
 
 Flaky tests waste hours: they fail intermittently in CI, pass on rerun, and hide real regressions. Deflake scans a pytest suite, diagnoses and fixes flaky tests with Fireworks Nexus, verifies each fix with 200 parallel reruns, and opens a pull request for review.
 
-Demo video: _TODO — add demo video link_
 
 ## Quickstart
 
